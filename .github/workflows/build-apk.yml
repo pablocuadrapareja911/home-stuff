@@ -53,6 +53,22 @@ jobs:
             exit 1
           fi
 
+      - name: Check www/ has no stale bundles
+        run: |
+          # El www/ commiteado debe llevar UN SOLO bundle JS y UN SOLO CSS:
+          # en la v1.0.32 se colaron 14 bundles viejos de 2 MB (las subidas
+          # por web a GitHub añaden archivos pero no borran los viejos con
+          # otro hash). Si hay más de uno, el build falla para que no se
+          # publique una APK con restos de versiones anteriores.
+          JS_COUNT=$(ls www/assets/index-*.js | wc -l)
+          CSS_COUNT=$(ls www/assets/index-*.css | wc -l)
+          echo "Bundles JS en www/assets: $JS_COUNT; CSS: $CSS_COUNT"
+          ls -la www/assets/
+          if [ "$JS_COUNT" -ne 1 ] || [ "$CSS_COUNT" -ne 1 ]; then
+            echo "www/assets tiene restos de builds anteriores. Borra los index-*.js/css viejos del repo y deja solo los del build actual." >&2
+            exit 1
+          fi
+
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -70,14 +86,50 @@ jobs:
       - name: Add Android platform
         run: npx cap add android
 
+      - name: Set versionCode and versionName from package.json
+        run: |
+          # Capacitor genera versionCode 1 y versionName "1.0" siempre:
+          # la APK no decía su versión real. versionCode = M*10000+m*100+p
+          # (1.0.33 -> 10033): crece con cada versión y Android lo usa para
+          # decidir si una APK es una actualización.
+          VERSION="${{ steps.version.outputs.version }}"
+          MAJOR=$(echo "$VERSION" | cut -d. -f1)
+          MINOR=$(echo "$VERSION" | cut -d. -f2)
+          PATCH=$(echo "$VERSION" | cut -d. -f3)
+          CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+          sed -i -E "s/versionCode [0-9]+/versionCode $CODE/" android/app/build.gradle
+          sed -i -E "s/versionName \"[^\"]*\"/versionName \"$VERSION\"/" android/app/build.gradle
+          grep -E "versionCode|versionName" android/app/build.gradle
+
       - name: Generate app icons and splash
         run: npx @capacitor/assets generate --iconBackgroundColor '#ffffff' --splashBackgroundColor '#ffffff'
 
       - name: Sync web assets
-        run: npx cap sync android
+        run: |
+          # `cap sync` ya limpia los assets, pero se borran a mano antes
+          # para que ningún resto viejo sobreviva si cambia su conducta.
+          rm -rf android/app/src/main/assets/public
+          npx cap sync android
 
-      - name: Build debug APK
-        run: cd android && ./gradlew assembleDebug --stacktrace
+      - name: Build debug APK (signed with the stable keystore)
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          # Firma estable (v1.0.33, bug 2): antes Gradle generaba un
+          # keystore de debug nuevo en cada runner y cada versión tenía
+          # una firma distinta -> Android rechazaba actualizar encima.
+          # El keystore vive solo como secreto de GitHub, nunca en el repo.
+          if [ -z "$ANDROID_KEYSTORE_B64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "Faltan los secretos ANDROID_KEYSTORE_B64 y/o ANDROID_KEYSTORE_PASSWORD." >&2
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > android/app/home-stuff-release.keystore
+          cd android && ./gradlew assembleDebug --stacktrace \
+            -Pandroid.injected.signing.store.file="$PWD/app/home-stuff-release.keystore" \
+            -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias=home-stuff \
+            -Pandroid.injected.signing.key.password="$ANDROID_KEYSTORE_PASSWORD"
 
       - name: Upload APK as artifact
         uses: actions/upload-artifact@v4

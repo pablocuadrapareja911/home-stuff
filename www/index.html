@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="es">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
@@ -10,10 +10,82 @@
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
     <title>Home Stuff</title>
     
-  <link rel="stylesheet" crossorigin href="./assets/index-vhcrm2j4.css"><script type="module" crossorigin src="./assets/index-ykpqjzpc.js"></script></head>
+  <link rel="stylesheet" crossorigin href="./assets/index-asvb8gdn.css"><script type="module" crossorigin src="./assets/index-8tvssrs2.js"></script></head>
   <body>
-    <div
-      data-generated-space-root=""
-    ></div>
+    <div data-generated-space-root="">
+      <!-- Guardián de arranque (v1.0.33): si React no llega a montar, la
+           pantalla NO se queda en negro sin más. Mientras carga se ve la
+           casa y "Cargando tu casa…"; si en ~12 s la app no ha arrancado
+           (p. ej. un WebView viejo que no entiende el JavaScript, o un
+           fallo al arrancar), se explica en español sencillo qué ha
+           pasado y qué hacer. React sustituye todo esto al montar. -->
+      <div
+        id="hs-boot"
+        style="min-height:100dvh;background:#ffffff;color:#1f2937;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center"
+      >
+        <svg width="76" height="76" viewBox="0 0 64 64" role="img" aria-label="Home Stuff">
+          <path d="M32 5 3 29h7v30h15V43h14v16h15V29h7L32 5z" fill="#ea580c" />
+          <rect x="27" y="43" width="10" height="16" rx="1.5" fill="#6366f1" />
+        </svg>
+        <p style="font-size:22px;font-weight:800;margin:0">Home Stuff</p>
+        <p id="hs-boot-msg" style="font-size:15px;margin:0;color:#4b5563">Cargando tu casa…</p>
+        <div id="hs-boot-error" hidden style="max-width:340px">
+          <p style="font-size:15px;line-height:1.55;margin:0 0 12px;color:#4b5563">
+            Home Stuff no ha podido arrancar en este móvil.
+          </p>
+          <p style="font-size:15px;line-height:1.55;margin:0 0 12px;color:#4b5563">
+            Lo más probable es que la versión de <b>Android System WebView</b> de este
+            móvil esté desactualizada y no pueda abrir la app. Abre
+            <b> Play Store</b>, busca «Android System WebView», pulsa
+            <b> Actualizar</b> y vuelve a abrir Home Stuff.
+          </p>
+          <p style="font-size:15px;line-height:1.55;margin:0 0 16px;color:#4b5563">
+            Si ya está actualizado y sigue sin arrancar, prueba a reiniciar el móvil.
+          </p>
+          <button
+            type="button"
+            onclick="window.location.reload()"
+            style="border:0;border-radius:999px;background:#6366f1;color:#fff;font-size:15px;font-weight:700;padding:12px 24px;cursor:pointer"
+          >
+            Reintentar
+          </button>
+        </div>
+      </div>
+    </div>
+    <script>
+      // Guardián de arranque: si la app no monta, enseñar el error de
+      // arriba en vez de dejar la pantalla en negro. `App.tsx` pone
+      // `window.__homeStuffMounted = true` en cuanto React monta.
+      (function () {
+        var boot = document.getElementById("hs-boot");
+        if (!boot) return;
+        var shown = false;
+        function showError() {
+          if (shown || window.__homeStuffMounted) return;
+          shown = true;
+          // El "Cargando…" ya no vale: el bloque de error empieza con
+          // la misma frase, así que se esconde para no repetirla.
+          var msg = document.getElementById("hs-boot-msg");
+          if (msg) msg.hidden = true;
+          var err = document.getElementById("hs-boot-error");
+          if (err) err.hidden = false;
+        }
+        // Si el bundle no se puede ni cargar (WebView viejo que no
+        // entiende el JavaScript): el error del script lo enseña al
+        // momento, sin esperar al temporizador.
+        var scripts = document.querySelectorAll('script[type="module"]');
+        for (var i = 0; i < scripts.length; i++) {
+          scripts[i].addEventListener("error", showError);
+        }
+        // Un fallo al evaluar el bundle también es un error de ventana.
+        window.addEventListener("error", function () {
+          if (!window.__homeStuffMounted) showError();
+        });
+        // Si en 12 s React no ha montado, se explica qué pasa y qué hacer.
+        // (Si la app monta después —conexión muy lenta—, React sustituye
+        // este bloque entero y el mensaje desaparece solo.)
+        setTimeout(showError, 12000);
+      })();
+    </script>
   </body>
 </html>
