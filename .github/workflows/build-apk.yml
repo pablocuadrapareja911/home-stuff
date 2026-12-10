@@ -1,5 +1,13 @@
 name: Build APK
 
+# La versión de la Release sale del `package.json` commiteado en el
+# repo (paso "Read version"), NO del número de ejecución: el www/
+# commiteado se reconstruye con BUILD_VERSION igual a esa versión
+# (ver README.md), así el tag y la versión instalada que lleva la APK
+# coinciden siempre y el actualizador no avisa de una actualización
+# perpetua. Antes el tag era v1.0.<run_number> y la app decía 1.0.25,
+# así que la siguiente Release avisaba siempre de actualizar.
+
 on:
   push:
     branches: [main]
@@ -8,12 +16,42 @@ on:
 permissions:
   contents: write
 
+# Dos pushes seguidos no crean dos Releases: el segundo espera a que
+# termine el primero (sin cancelar el que está en curso, para no dejar
+# una Release a medias).
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Read version from package.json
+        id: version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "package.json version no válida: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Version de la Release: v$VERSION"
+
+      - name: Check bundle version matches package.json
+        run: |
+          # El www/ commiteado debe llevar incrustada la misma versión
+          # que package.json: si no, la APK diría una versión y el tag
+          # otra, y el actualizador avisaría siempre. Falla el build
+          # antes de crear la Release para que no se publique nada roto.
+          if ! grep -r -F "\"${{ steps.version.outputs.version }}\"" www/assets/*.js www/index.html > /dev/null; then
+            echo "El bundle en www/ no lleva la versión ${{ steps.version.outputs.version }} incrustada." >&2
+            echo "Reconstruye www/ con: BUILD_VERSION=v${{ steps.version.outputs.version }} bun ./build-client.mjs" >&2
+            exit 1
+          fi
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -51,8 +89,8 @@ jobs:
       - name: Create Release with APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: Home Stuff v1.0.${{ github.run_number }}
+          tag_name: v${{ steps.version.outputs.version }}
+          name: Home Stuff v${{ steps.version.outputs.version }}
           body: APK debug de Home Stuff construida automáticamente con Capacitor.
           files: android/app/build/outputs/apk/debug/app-debug.apk
           generate_release_notes: true
