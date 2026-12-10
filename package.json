@@ -9,6 +9,7 @@
     "@capacitor/assets": "^3.0.1",
     "@capacitor/cli": "^7.0.0",
     "@capacitor/core": "^7.0.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.6.0"
   },
   "name": "home-stuff",
@@ -17,5 +18,5 @@
     "build:apk": "npx cap sync android && cd android && ./gradlew assembleDebug",
     "sync": "npx cap sync android"
   },
-  "version": "1.0.32"
+  "version": "1.0.33"
 }
