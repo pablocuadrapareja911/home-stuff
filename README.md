@@ -21,12 +21,48 @@ empaquetada con [Capacitor](https://capacitorjs.com/) para Android.
 ## Cómo se construye la APK
 
 Cada push a la rama `main` dispara el workflow **Build APK** en GitHub
-Actions, que instala Node 20, Java 17 y el Android SDK, añade la plataforma
+Actions, que instala Node 22, Java 21 y el Android SDK, añade la plataforma
 Android con Capacitor y construye una APK debug (`assembleDebug`, sin firmar).
+
+La app web (`www/`) se construye en local con `bun ./build-client.mjs`
+desde el artefacto. Ese script incrusta la **versión instalada** que usa
+el actualizador dentro de la app para decidir si hay una versión nueva.
+
+## Cómo se publica una versión nueva (app y web al unísono)
+
+La web y la APK salen SIEMPRE del mismo `www/` commiteado, y el tag de
+la Release sale del `package.json` commiteado. Para publicar, en este
+orden exacto:
+
+1. **Subir la versión en `package.json`** (p. ej. de `1.0.25` a `1.0.26`).
+2. **Reconstruir `www/` con esa versión** (desde el artefacto):
+   ```sh
+   cd ~/workspace/ts-spaces/home-stuff
+   BUILD_VERSION=v1.0.26 bun ~/workspace/home-stuff-apk/build-client.mjs
+   ```
+   `BUILD_VERSION` tiene que ser igual a la versión de `package.json`.
+   Si no se pasa, el script usa `package.json` como respaldo, pero
+   conviene pasarla explícita para que no haya dudas.
+3. **Comprobar que el bundle lleva la versión nueva**:
+   ```sh
+   grep -r -F '"1.0.26"' ~/workspace/home-stuff-apk/www/assets/*.js
+   ```
+4. **Hacer commit de `package.json` y de `www/` juntos y push a `main`**.
+   El workflow hace el resto: lee la versión de `package.json`, comprueba
+   que el bundle la lleva incrustada (si no, falla ANTES de crear la
+   Release), construye la APK y crea la Release `v1.0.26` con el archivo
+   `app-debug.apk`. La web (GitHub Pages) se publica desde el mismo
+   `www/`, así que app y web van al unísono.
+5. **Si el workflow falla en la comprobación de versión**, es que el
+   `www/` commiteado no se reconstruyó con la versión nueva: repetir
+   los pasos 2-4.
+
+Dos pushes seguidos no crean dos Releases: el workflow tiene
+`concurrency: build-apk` y el segundo espera a que termine el primero.
 
 La APK se puede descargar de dos formas:
 
-1. **Releases**: cada compilación crea una Release `v1.0.<nº de ejecución>`
+1. **Releases**: cada compilación crea una Release `v<versión de package.json>`
    con el archivo `app-debug.apk` adjunto.
 2. **Actions**: en la pestaña *Actions* del repositorio, en la ejecución
    correspondiente, en el artefacto `home-stuff-debug-apk`.
