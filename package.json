@@ -19,5 +19,5 @@
     "build:apk": "npx cap sync android && cd android && ./gradlew assembleDebug",
     "sync": "npx cap sync android"
   },
-  "version": "1.0.39"
+  "version": "1.0.40"
 }
