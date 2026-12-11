@@ -126,7 +126,13 @@ jobs:
           # debuggable=true deja depurar la app instalada. Como
           # android/ se genera desde cero en cada build, el parche
           # vive en scripts/harden-android.py, no en archivos
-          # versionados. El script falla si algo no queda en false.
+          # versionados. El script pone allowBackup="false" en el
+          # manifiesto y debuggable=false en el build type debug de
+          # build.gradle (ese valor lo inyecta AGP en el manifiesto
+          # fusionado). OJO: android:debuggable NO se escribe nunca
+          # en el manifiesto: el lint de Android (HardcodedDebugMode)
+          # lo considera un error fatal y aborta el build — eso tumbó
+          # el Build APK nº 36. El script falla si algo no queda bien.
           python3 scripts/harden-android.py android
 
       - name: Generate app icons and splash
@@ -162,11 +168,13 @@ jobs:
       - name: Verify APK manifest flags (S-5)
         run: |
           # La APK construida tiene que llevar allowBackup=false y
-          # debuggable=false en su manifiesto fusionado. El paso
-          # "Harden Android manifest" ya parchea el proyecto, pero el
-          # valor final lo decide la fusión de Gradle: se comprueba
-          # parseando el AndroidManifest.xml binario de la APK. Si no
-          # están en false, el build falla antes de crear la Release.
+          # debuggable=false en su manifiesto fusionado (debuggable
+          # ausente también vale: ausente significa no depurable). El
+          # paso "Harden Android manifest" ya parchea el proyecto,
+          # pero el valor final lo decide la fusión de Gradle: se
+          # comprueba parseando el AndroidManifest.xml binario de la
+          # APK. Si no están bien, el build falla antes de crear la
+          # Release.
           python3 scripts/check-apk-manifest.py android/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload APK as artifact
