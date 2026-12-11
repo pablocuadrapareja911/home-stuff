@@ -1,0 +1,1 @@
+import{s as e}from"./index-h0taee0j.js";var o={name:"chevron-left",size:24,node:[["path",{d:"m15 18-6-6 6-6",key:"1wnfg3"}]]};o.node;var n=e(o),r={name:"chevron-right",size:24,node:[["path",{d:"m9 18 6-6-6-6",key:"mthhwq"}]]};r.node;var a=e(r);export{n as ve,a as xe};
