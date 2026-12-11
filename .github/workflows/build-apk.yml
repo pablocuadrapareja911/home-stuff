@@ -55,19 +55,35 @@ jobs:
 
       - name: Check www/ has no stale bundles
         run: |
-          # El www/ commiteado debe llevar UN SOLO bundle JS y UN SOLO CSS:
+          # El www/ commiteado debe llevar solo bundles del build actual:
           # en la v1.0.32 se colaron 14 bundles viejos de 2 MB (las subidas
           # por web a GitHub añaden archivos pero no borran los viejos con
-          # otro hash). Si hay más de uno, el build falla para que no se
-          # publique una APK con restos de versiones anteriores.
-          JS_COUNT=$(ls www/assets/index-*.js | wc -l)
+          # otro hash). Desde la v1.0.36 el cliente divide el código en
+          # varios chunks (lazy loading), así que ya no hay un solo
+          # index-*.js: el control es que cada index-*.js esté
+          # referenciado por index.html o por otro asset (los de builds
+          # viejos no los referencia nadie). El CSS de entrada sigue
+          # siendo uno solo.
           CSS_COUNT=$(ls www/assets/index-*.css | wc -l)
-          echo "Bundles JS en www/assets: $JS_COUNT; CSS: $CSS_COUNT"
+          echo "Bundles CSS en www/assets: $CSS_COUNT"
           ls -la www/assets/
-          if [ "$JS_COUNT" -ne 1 ] || [ "$CSS_COUNT" -ne 1 ]; then
-            echo "www/assets tiene restos de builds anteriores. Borra los index-*.js/css viejos del repo y deja solo los del build actual." >&2
+          if [ "$CSS_COUNT" -ne 1 ]; then
+            echo "www/assets tiene más de un index-*.css. Borra los viejos del repo y deja solo el del build actual." >&2
             exit 1
           fi
+          STALE=0
+          for f in www/assets/index-*.js; do
+            b=$(basename "$f")
+            if ! grep -l -F "$b" www/assets/*.js www/index.html 2>/dev/null | grep -v -x "$f" | grep -q .; then
+              echo "Bundle sin referenciar (resto de un build anterior): $f" >&2
+              STALE=1
+            fi
+          done
+          if [ "$STALE" -ne 0 ]; then
+            echo "www/assets tiene bundles viejos sin referenciar. Borra los index-*.js sin referenciar del repo." >&2
+            exit 1
+          fi
+          echo "Todos los bundles JS están referenciados por el build actual."
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -101,8 +117,20 @@ jobs:
           sed -i -E "s/versionName \"[^\"]*\"/versionName \"$VERSION\"/" android/app/build.gradle
           grep -E "versionCode|versionName" android/app/build.gradle
 
+      - name: Harden Android manifest (S-5)
+        run: |
+          # S-5 (v1.0.36): la APK salía con debuggable="true" y
+          # allowBackup="true". allowBackup=true hace que Android
+          # restaure datos viejos tras reinstalar (sospecha principal
+          # de la pantalla negra en el Android de Rocío) y
+          # debuggable=true deja depurar la app instalada. Como
+          # android/ se genera desde cero en cada build, el parche
+          # vive en scripts/harden-android.py, no en archivos
+          # versionados. El script falla si algo no queda en false.
+          python3 scripts/harden-android.py android
+
       - name: Generate app icons and splash
-        run: npx @capacitor/assets generate --iconBackgroundColor '#ffffff' --splashBackgroundColor '#ffffff'
+        run: npx @capacitor/assets generate --iconBackgroundColor '#ffffff' --splashBackgroundColor '#ffffff' --splashBackgroundColorDark '#ffffff'
 
       - name: Sync web assets
         run: |
@@ -130,6 +158,16 @@ jobs:
             -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
             -Pandroid.injected.signing.key.alias=home-stuff \
             -Pandroid.injected.signing.key.password="$ANDROID_KEYSTORE_PASSWORD"
+
+      - name: Verify APK manifest flags (S-5)
+        run: |
+          # La APK construida tiene que llevar allowBackup=false y
+          # debuggable=false en su manifiesto fusionado. El paso
+          # "Harden Android manifest" ya parchea el proyecto, pero el
+          # valor final lo decide la fusión de Gradle: se comprueba
+          # parseando el AndroidManifest.xml binario de la APK. Si no
+          # están en false, el build falla antes de crear la Release.
+          python3 scripts/check-apk-manifest.py android/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload APK as artifact
         uses: actions/upload-artifact@v4
