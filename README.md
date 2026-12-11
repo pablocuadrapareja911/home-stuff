@@ -22,11 +22,41 @@ empaquetada con [Capacitor](https://capacitorjs.com/) para Android.
 
 Cada push a la rama `main` dispara el workflow **Build APK** en GitHub
 Actions, que instala Node 22, Java 21 y el Android SDK, añade la plataforma
-Android con Capacitor y construye una APK debug (`assembleDebug`, sin firmar).
+Android con Capacitor y construye una APK debug (`assembleDebug`, firmada
+con el keystore estable desde la v1.0.33, para que las actualizaciones se
+instalen encima sin desinstalar).
 
 La app web (`www/`) se construye en local con `bun ./build-client.mjs`
 desde el artefacto. Ese script incrusta la **versión instalada** que usa
 el actualizador dentro de la app para decidir si hay una versión nueva.
+
+### Manifiesto Android (S-5)
+
+La APK se construye con `android:allowBackup="false"` y
+`android:debuggable="false"`. Con `allowBackup="true"` (el valor por
+defecto de Capacitor), Android restauraba datos guardados viejos tras
+reinstalar, que es la sospecha principal de la pantalla negra en el
+Android de Rocío; con `debuggable="true"`, cualquiera podía depurar la
+app instalada. Como `android/` se genera desde cero en cada build, el
+arreglo vive en el repo y no en archivos versionados:
+
+- `scripts/harden-android.py` — pone `allowBackup="false"` en el
+  manifiesto generado y añade `debuggable false` al build type debug
+  de `build.gradle` (ese valor lo inyecta Gradle en el manifiesto
+  fusionado, y es el que acaba en la APK). OJO: `android:debuggable`
+  NO se escribe nunca en el manifiesto: el lint de Android
+  (HardcodedDebugMode) lo considera un error fatal y aborta el build
+  (eso tumbó el Build APK nº 36 de la v1.0.36); si el manifiesto
+  trajera uno, el script lo elimina.
+- `scripts/check-apk-manifest.py` — tras construir la APK, parsea su
+  `AndroidManifest.xml` binario y falla el build si `allowBackup` no
+  es `false` o si `debuggable` es `true` (ausente también vale:
+  ausente significa no depurable).
+
+El keystore estable (firma) vive solo como secreto de GitHub
+(`ANDROID_KEYSTORE_B64` y `ANDROID_KEYSTORE_PASSWORD`), nunca en el
+repo; hay una copia de seguridad fuera del repo que no debe perderse,
+porque sin ella ninguna versión futura podrá actualizarse encima.
 
 ## Cómo se publica una versión nueva (app y web al unísono)
 
