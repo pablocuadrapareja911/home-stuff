@@ -4,8 +4,15 @@ enseña los atributos del elemento <application> (allowBackup,
 debuggable, ...). Sin dependencias: solo la librería estándar.
 
 Uso: python3 check-apk-manifest.py ruta/a/app-debug.apk
-Sale con código 0 solo si android:allowBackup y android:debuggable
-son "false" (S-5); si no, sale con código 1 para que el build falle.
+Sale con código 0 solo si android:allowBackup es "false" y
+android:debuggable es "false" o no está (S-5); si no, sale con
+código 1 para que el build falle. Debuggable ausente también es
+correcto: Android solo considera depurable la app si el atributo
+está presente y es "true". AGP inyecta el valor desde el build type
+(`debug { debuggable false }` en build.gradle), pero si alguna
+versión de AGP omite el atributo cuando es false, ausente no debe
+tumbar el build. En cambio allowBackup ausente significa true por
+defecto, así que ese sí se exige explícito en "false".
 """
 import struct
 import sys
@@ -105,13 +112,25 @@ def main():
     debuggable = app.get("debuggable", "(no está)")
     print(f"android:allowBackup = {allow_backup}")
     print(f"android:debuggable = {debuggable}")
-    if allow_backup != "false" or debuggable != "false":
+    # allowBackup ausente significa true por defecto: se exige
+    # explícito en "false". Debuggable ausente significa no
+    # depurable (Android solo depura si el atributo es "true").
+    if allow_backup != "false":
         print(
-            "ERROR: la APK no lleva allowBackup=false y debuggable=false "
+            "ERROR: la APK no lleva android:allowBackup=false "
             "(S-5). Revisa scripts/harden-android.py.",
             file=sys.stderr,
         )
         sys.exit(1)
+    if debuggable not in ("false", "(no está)"):
+        print(
+            "ERROR: la APK lleva android:debuggable=true "
+            "(S-5). Revisa scripts/harden-android.py.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if debuggable == "(no está)":
+        print("Nota: android:debuggable no aparece en el manifiesto de la APK (ausente = no depurable).")
 
 
 if __name__ == "__main__":
