@@ -17,7 +17,7 @@
 // resuelven a partir de este archivo, no de rutas absolutas de la VM:
 // se puede sobrescribir el artefacto con HOME_STUFF_SPACE_DIR).
 
-import { cp, readFile, rm } from "node:fs/promises";
+import { cp, readFile, rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -31,7 +31,14 @@ const SPACE_DIR =
   join(APK_DIR, "..", "ts-spaces", "home-stuff");
 const SDK_DIR = join(SPACE_DIR, "node_modules/@hatch/space-sdk/dist");
 const OUTDIR = join(APK_DIR, "www");
-const RENDER_ENDPOINT = "https://home-stuff-server.onrender.com/actions";
+const TMPDIR = join(APK_DIR, "www.tmp");
+// Endpoint del servidor al que apunta el cliente. Por defecto, el
+// Render de producción; se puede cambiar con la variable de entorno
+// RENDER_ENDPOINT (p. ej. para probar contra un servidor local sin
+// tocar el código).
+const RENDER_ENDPOINT =
+  process.env.RENDER_ENDPOINT?.trim() ||
+  "https://home-stuff-server.onrender.com/actions";
 
 // Versión instalada que se incrusta en el bundle (sin la "v") y que el
 // actualizador (updater.ts) usa como parte de su referencia efectiva:
@@ -184,12 +191,17 @@ const platformVersion = await readFile(join(SPACE_DIR, "space.json"), "utf8")
   .then((t) => JSON.parse(t).platformVersion)
   .catch(() => 0);
 
-await rm(OUTDIR, { force: true, recursive: true });
+// Build atómico (1.0.56): se construye en www.tmp y solo se sustituye
+// www/ si todo sale bien; un fallo no deja la web a medias.
+await rm(TMPDIR, { force: true, recursive: true });
 
 const result = await Bun.build({
   entrypoints: [join(SPACE_DIR, "client/index.html")],
-  outdir: OUTDIR,
+  outdir: TMPDIR,
   minify: true,
+  // splitting: el import dinámico de pdf.js (solo al abrir un PDF en
+  // el importador) sale como chunk aparte y no pesa en la carga inicial.
+  splitting: true,
   define: {
     "process.env.NODE_ENV": JSON.stringify("production"),
     __HATCH_SPACE_PLATFORM_VERSION__: JSON.stringify(
@@ -229,8 +241,31 @@ for (const output of result.outputs) {
   }
   if (changed) await Bun.write(output.path, text);
 }
+// Compatibilidad con WebViews viejos (v1.0.33, bug pantalla negra):
+// Bun no baja el nivel del JavaScript: emite sintaxis moderna
+// (asignación lógica `||=`, campos privados `#x`, `?.`, `??`) y el
+// bundle solo se parsea a partir de ES2022. Un Android System WebView
+// anterior a Chrome 85 no puede ni parsearlo: la app no monta y la
+// pantalla se queda en negro (el body es un div vacío). Se baja cada
+// .js a ES2019 (Chrome 71+, 2019) con esbuild, sin reempaquetar: los
+// import dinámicos, las rutas de los chunks y las URLs de los assets
+// no cambian (esbuild.transform solo reescribe la sintaxis).
+const esbuild = await import("esbuild");
+for (const output of result.outputs) {
+  if (!/\.js$/.test(output.path)) continue;
+  const text = await output.text();
+  const down = await esbuild.transform(text, {
+    loader: "js",
+    target: "es2019",
+    minify: true,
+  });
+  await Bun.write(output.path, down.code);
+  console.log(
+    `  downlevel ES2019: ${basename(output.path)} (${text.length} -> ${down.code.length} bytes)`,
+  );
+}
 if (needsPdfjsAssets) {
-  await cp(join(SDK_DIR, "pdfjs-assets"), join(OUTDIR, "assets", "pdfjs"), {
+  await cp(join(SDK_DIR, "pdfjs-assets"), join(TMPDIR, "assets", "pdfjs"), {
     recursive: true,
   });
 }
@@ -241,7 +276,7 @@ if (needsPdfjsAssets) {
 // sí podemos servirlo como archivo propio.
 await cp(
   join(APK_DIR, "favicon-512.png"),
-  join(OUTDIR, "favicon.png"),
+  join(TMPDIR, "favicon.png"),
 );
 // Icono de pantalla de inicio de iOS: iOS no usa el favicon ni el
 // manifest; usa <link rel="apple-touch-icon">. 180×180, fondo blanco
@@ -249,9 +284,9 @@ await cp(
 // redondeadas (las pone el propio iOS).
 await cp(
   join(APK_DIR, "apple-touch-icon.png"),
-  join(OUTDIR, "apple-touch-icon.png"),
+  join(TMPDIR, "apple-touch-icon.png"),
 );
-const indexPath = join(OUTDIR, "index.html");
+const indexPath = join(TMPDIR, "index.html");
 const indexHtml = await readFile(indexPath, "utf8");
 await Bun.write(
   indexPath,
@@ -261,5 +296,7 @@ await Bun.write(
   ),
 );
 
-console.log(`OK: bundle en ${OUTDIR}`);
+await rm(OUTDIR, { force: true, recursive: true });
+await rename(TMPDIR, OUTDIR);
+console.log(`OK: bundle en ${OUTDIR} (versión ${CURRENT_APP_VERSION}, endpoint ${RENDER_ENDPOINT})`);
 for (const o of result.outputs) console.log(`  ${o.path} (${o.size} bytes)`);

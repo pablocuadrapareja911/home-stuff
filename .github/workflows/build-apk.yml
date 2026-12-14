@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 # Dos pushes seguidos no crean dos Releases: el segundo espera a que
 # termine el primero (sin cancelar el que está en curso, para no dejar
@@ -26,9 +26,15 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Read version from package.json
         id: version
@@ -72,7 +78,7 @@ jobs:
             exit 1
           fi
           STALE=0
-          for f in www/assets/index-*.js; do
+          for f in www/assets/*.js www/assets/*.css; do
             b=$(basename "$f")
             if ! grep -l -F "$b" www/assets/*.js www/index.html 2>/dev/null | grep -v -x "$f" | grep -q .; then
               echo "Bundle sin referenciar (resto de un build anterior): $f" >&2
@@ -83,7 +89,15 @@ jobs:
             echo "www/assets tiene bundles viejos sin referenciar. Borra los index-*.js sin referenciar del repo." >&2
             exit 1
           fi
-          echo "Todos los bundles JS están referenciados por el build actual."
+          echo "Todos los bundles están referenciados por el build actual."
+          if grep -r -E "localhost|127\.0\.0\.1" www/assets/*.js www/index.html > /dev/null; then
+            echo "El bundle lleva un endpoint local; no se publica." >&2
+            exit 1
+          fi
+          if ! grep -r -F "home-stuff-server.onrender.com" www/assets/*.js > /dev/null; then
+            echo "El bundle no lleva el endpoint de producción." >&2
+            exit 1
+          fi
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -97,7 +111,7 @@ jobs:
           java-version: "21"
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Add Android platform
         run: npx cap add android
@@ -184,11 +198,23 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
+  # La Release va en un job aparte, el único con permiso de escritura:
+  # el build (dependencias, firma) corre solo con lectura.
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: home-stuff-debug-apk
       - name: Create Release with APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.version.outputs.version }}
-          name: Home Stuff v${{ steps.version.outputs.version }}
+          tag_name: v${{ needs.build.outputs.version }}
+          name: Home Stuff v${{ needs.build.outputs.version }}
           body: APK debug de Home Stuff construida automáticamente con Capacitor.
-          files: android/app/build/outputs/apk/debug/app-debug.apk
+          files: app-debug.apk
           generate_release_notes: true
