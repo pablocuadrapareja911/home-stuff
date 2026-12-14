@@ -2,23 +2,25 @@
   "dependencies": {
     "@capacitor/app": "^7.0.0",
     "@capacitor/browser": "^7.0.0",
-    "@capacitor/camera": "^7.0.0",
-    "playwright-core": "^1.66.0"
+    "@capacitor/camera": "^7.0.0"
   },
-  "description": "Home Stuff \u2014 gesti\u00f3n del hogar: inventario, lista de la compra, recetas y planificador de comidas.",
+  "description": "Home Stuff — gestión del hogar: inventario, lista de la compra, recetas y planificador de comidas.",
   "devDependencies": {
     "@capacitor/android": "^7.0.0",
     "@capacitor/assets": "^3.0.1",
     "@capacitor/cli": "^7.0.0",
     "@capacitor/core": "^7.0.0",
     "esbuild": "^0.28.2",
-    "typescript": "^5.6.0"
+    "typescript": "^5.6.0",
+    "playwright-core": "^1.66.0"
   },
   "name": "home-stuff",
   "private": true,
   "scripts": {
-    "build:apk": "npx cap sync android && cd android && ./gradlew assembleDebug",
-    "sync": "npx cap sync android"
+    "build:client": "bun ./build-client.mjs",
+    "build:apk": "npm run build:client && npx cap sync android && cd android && ./gradlew assembleDebug",
+    "sync": "npx cap sync android",
+    "test": "node tests/run.mjs"
   },
-  "version": "1.0.55"
+  "version": "1.0.56"
 }
