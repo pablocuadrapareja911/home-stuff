@@ -28,8 +28,23 @@
 // Subcarpeta assets/pdfjs/: build-client.mjs copia ahí los assets de
 // pdf.js y el código los pide construyendo la ruta («assets/pdfjs/» +
 // nombre), así que los nombres sueltos no aparecen en el texto. Si un
-// archivo alcanzable cita el prefijo «assets/pdfjs/», esa carpeta entera
-// cuenta como alcanzable. Es la única excepción por carpeta.
+// archivo alcanzable cita el prefijo «assets/pdfjs/», esa carpeta
+// cuenta como alcanzable SOLO con la forma que copia build-client.mjs
+// (medio 2 del code review 1.0.57: antes toda la carpeta valía y un
+// resto viejo ahí dentro no se cazaba nunca): una sola carpeta de
+// versión, dentro solo cmaps/standard_fonts/wasm, y solo archivos
+// .bcmap/.pfb/.ttf/.wasm o LICENSE*. Cualquier otra cosa ahí es resto
+// de un build anterior y falla. Si el prefijo se cita y la carpeta no
+// está, también falla (importar PDF se rompería en silencio).
+//
+// El endpoint que se exige en el principal es la URL completa de
+// acciones (https://<host>/actions), no solo el host: la URL de
+// /health lleva el mismo host y antes tapaba un endpoint equivocado.
+// Las citas absolutas («/assets/…») y las concatenadas de dos cadenas
+// («"./Fantasma-"+"999.js"») también cuentan como cita. Lo que sigue
+// sin cazarse, por ser el método textual: un chunk viejo citado solo
+// en un comentario cuenta como alcanzable, y la versión en un
+// comentario taparía su ausencia real (aceptado y documentado).
 //
 // localhost: solo se marca como endpoint local si aparece como URL
 // (http://localhost, //127.0.0.1:..., localhost:1234). La palabra
@@ -56,15 +71,21 @@ function listFiles(dir, prefix = "") {
 /** Referencias locales citadas en un texto (html/js/css). */
 function citedPaths(text) {
   const refs = new Set();
-  // href="..." / src="..." y cadenas entre comillas con ruta local.
+  // href="..." / src="..." y cadenas entre comillas con ruta local,
+  // incluida la absoluta («/assets/…», medio 2 de la 1.0.57: antes su
+  // ausencia no fallaba).
   // Ojo: «"./qcms_bg.js":{...}» en el chunk de pdf.js es la clave del
   // objeto de imports de wasm-bindgen, no un archivo que se cargue:
   // una ruta citada como clave de objeto (seguida de «:») no es cita.
-  const re = /["'`](\.{1,2}\/[^"'`\s]+|assets\/[^"'`\s]+)["'`](?!\s*:)/g;
+  const re = /["'`](\.{1,2}\/[^"'`\s]+|\/assets\/[^"'`\s]+|assets\/[^"'`\s]+)["'`](?!\s*:)/g;
   for (const m of text.matchAll(re)) refs.add(m[1]);
+  // Cita concatenada de dos cadenas: "./Fantasma-"+"999.js".
+  const concat =
+    /["'`](\.{1,2}\/[^"'`\s]*|\/assets\/[^"'`\s]*|assets\/[^"'`\s]*)["'`]\s*\+\s*["'`]([^"'`\s]+)["'`]/g;
+  for (const m of text.matchAll(concat)) refs.add(m[1] + m[2]);
   // url(...) de CSS, con o sin comillas.
   for (const m of text.matchAll(/url\(\s*["']?([^"')\s]+)["']?\s*\)/g)) {
-    if (/^(\.{1,2}\/|assets\/)/.test(m[1])) refs.add(m[1]);
+    if (/^(\.{1,2}\/|\/assets\/|assets\/)/.test(m[1])) refs.add(m[1]);
   }
   return [...refs]
     .map((r) => r.split(/[?#]/)[0])
@@ -105,7 +126,7 @@ export function checkWww(wwwDir, { version, endpointHost }) {
       // assets/ pero cita como si estuviera en la raíz: así lo emite
       // Bun). Vale cualquiera de las dos si el archivo existe.
       const fromDir = posix.normalize(posix.join(posix.dirname(current), ref));
-      const fromRoot = posix.normalize(ref.replace(/^\.\//, ""));
+      const fromRoot = posix.normalize(ref.replace(/^\.?\//, ""));
       const target = fileSet.has(fromDir) ? fromDir : fileSet.has(fromRoot) ? fromRoot : null;
       if (target == null) {
         missing.add(`${ref} (citado por ${current})`);
@@ -118,22 +139,54 @@ export function checkWww(wwwDir, { version, endpointHost }) {
   for (const m of [...missing].sort()) {
     errors.push(`asset citado que no existe en www/: ${m}`);
   }
+  // assets/pdfjs/ con lista blanca (ver cabecera): una sola versión,
+  // solo cmaps/standard_fonts/wasm y solo sus tipos de archivo.
+  const pdfjsFiles = files.filter((f) => f.startsWith("assets/pdfjs/"));
+  if (pdfjsPrefixCited && pdfjsFiles.length === 0) {
+    errors.push(
+      "el código cita «assets/pdfjs/» pero www/assets/pdfjs/ no existe o está vacía: importar PDF fallaría; reconstruye www/",
+    );
+  }
   if (pdfjsPrefixCited) {
-    for (const f of files) if (f.startsWith("assets/pdfjs/")) reachable.add(f);
+    const versions = new Set(pdfjsFiles.map((f) => f.split("/")[2]));
+    if (versions.size > 1) {
+      errors.push(
+        `sobran versiones de pdf.js en www/assets/pdfjs/ (${[...versions].sort().join(", ")}): ` +
+          `solo puede haber una; borra las de builds anteriores`,
+      );
+    }
+    for (const f of pdfjsFiles) {
+      const parts = f.split("/");
+      const shapeOk =
+        parts.length === 5 &&
+        ["cmaps", "standard_fonts", "wasm"].includes(parts[3]) &&
+        (/\.(bcmap|pfb|ttf|wasm)$/i.test(parts[4]) || parts[4].startsWith("LICENSE"));
+      if (shapeOk && versions.size === 1) reachable.add(f);
+      else if (!shapeOk) {
+        errors.push(
+          `archivo inesperado en www/${f}: en assets/pdfjs/ solo valen ` +
+            `<versión>/(cmaps|standard_fonts|wasm)/(.bcmap|.pfb|.ttf|.wasm|LICENSE*); es resto de un build anterior`,
+        );
+        reachable.add(f); // ya se ha dicho el error concreto; no repetirlo como no alcanzable
+      }
+    }
   }
 
   // Excepción CSS de vista lazy: un CSS sin referenciar por vista
-  // alcanzable con su prefijo. Dos con el mismo prefijo = sobra uno.
+  // alcanzable con su nombre de vista COMPLETO (sin el hash final:
+  // «Mi-Vista-bbb.js» admite «Mi-Vista-*.css», no «Mi-Otra-*.css»;
+  // medio 2 de la 1.0.57). Dos con el mismo nombre = sobra uno.
+  const viewName = (base) => base.replace(/-[^-]+\.[^.]+$/, "");
   const reachableViewPrefixes = new Set(
     [...reachable]
       .filter((f) => f.startsWith("assets/") && f.endsWith(".js") && !posix.basename(f).startsWith("index-"))
-      .map((f) => posix.basename(f).split("-")[0]),
+      .map((f) => viewName(posix.basename(f))),
   );
   const lazyCssByPrefix = new Map();
   for (const f of files) {
     if (reachable.has(f) || !f.endsWith(".css")) continue;
     const base = posix.basename(f);
-    const prefix = base.split("-")[0];
+    const prefix = viewName(base);
     if (f.startsWith("assets/") && !base.startsWith("index-") && reachableViewPrefixes.has(prefix)) {
       const list = lazyCssByPrefix.get(prefix) ?? [];
       list.push(f);
@@ -177,12 +230,15 @@ export function checkWww(wwwDir, { version, endpointHost }) {
       errors.push(
         `el bundle principal www/${mainBundle} no lleva la versión "${version}" de package.json` +
           (found.length ? ` (lleva ${found.join(", ")})` : "") +
-          `. Reconstruye www/ con BUILD_VERSION=v${version} bun ./build-client.mjs antes de publicar`,
+          `. Reconstruye www/ con BUILD_VERSION=${version} bun ./build-client.mjs antes de publicar`,
       );
     }
-    if (!mainText.includes(endpointHost)) {
+    // URL completa de acciones, no solo el host (la de /health lleva
+    // el mismo host y tapaba un endpoint equivocado).
+    const endpoint = `https://${endpointHost}/actions`;
+    if (!mainText.includes(endpoint)) {
       errors.push(
-        `el bundle principal www/${mainBundle} no lleva el endpoint de producción ${endpointHost}; no se publica`,
+        `el bundle principal www/${mainBundle} no lleva el endpoint de producción ${endpoint}; no se publica`,
       );
     }
   }

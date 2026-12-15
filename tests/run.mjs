@@ -12,17 +12,33 @@
 //  3. Simulaciones del chequeo de bundles con fixtures temporales
 //     generadas aquí (pareja de chunks viejos que se citan, imagen
 //     vieja, CSS lazy legítimo, asset citado inexistente, bundle viejo
-//     tapando la versión, localhost legítimo vs endpoint local).
-//  4. Alarma de contrato cliente↔servidor real (tests/contract-check.mjs).
+//     tapando la versión, localhost legítimo vs endpoint local,
+//     endpoint solo /health, resto en assets/pdfjs/, CSS de otra vista
+//     con el mismo primer segmento, citado absoluto/concatenado).
+//  4. Alarma de contrato cliente↔servidor real (tests/contract-check.mjs):
+//     digest, regeneración en temporal comparada y conjuntos de
+//     acciones; con simulaciones de mutación en copias (límite cambiado
+//     en el servidor, acción renombrada, fields.ts tocado) que deben
+//     hacerla fallar — alto 5 / decisión 15 de la 1.0.58.
 //  5. Lógica real del cliente (tests/logic-tests.mjs).
 //
 // 4 y 5 necesitan el cliente y el servidor al lado (workspace local).
-// En CI este repo va solo: se avisa en voz alta y se saltan; el chequeo
-// de www/ (2 y 3) corre siempre, también en CI. Con
-// HS_REQUIRE_SOURCES=1 la ausencia de fuentes es fallo (úsalo en local
-// antes de publicar para que nada se salte en silencio).
+// En CI este repo va solo: se avisa en voz alta, también en el resumen
+// del job (GITHUB_STEP_SUMMARY), y se saltan; el chequeo de www/ (2 y
+// 3) corre siempre, también en CI. Con HS_REQUIRE_SOURCES=1 la
+// ausencia de fuentes es fallo (úsalo en local antes de publicar para
+// que nada se salte en silencio).
 
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -131,6 +147,43 @@ sim("clave de objeto wasm («./qcms_bg.js»:) no es un asset citado",
   { ...BASE, "assets/Planner-bbb.js": '{"./qcms_bg.js":{__proto__:null}}' }, true);
 sim("archivo suelto en la raíz de www/ falla",
   { ...BASE, "viejo.txt": "x" }, false, "viejo.txt");
+sim("endpoint solo /health en el principal falla (host no basta)",
+  { ...BASE,
+    "assets/index-aaa.js": `"1.0.57" "https://${ENDPOINT_HOST}/health" "./Planner-bbb.js" "./assets/logo-ccc.jpg"` },
+  false, "endpoint de producción");
+const PDFJS = {
+  ...BASE,
+  "assets/index-aaa.js": `${BASE["assets/index-aaa.js"]} "assets/pdfjs/"`,
+  "assets/pdfjs/5.4.624/cmaps/Adobe-GB1.bcmap": "x",
+  "assets/pdfjs/5.4.624/wasm/qcms_bg.wasm": "x",
+  "assets/pdfjs/5.4.624/standard_fonts/LiberationSans-Regular.ttf": "x",
+};
+sim("assets/pdfjs/ con la forma del build pasa", PDFJS, true);
+sim("resto viejo dentro de assets/pdfjs/ falla",
+  { ...PDFJS, "assets/pdfjs/viejo-999.js": "x" }, false, "pdfjs");
+sim("dos versiones de pdf.js en assets/pdfjs/ falla",
+  { ...PDFJS, "assets/pdfjs/4.0.0/cmaps/Adobe-GB1.bcmap": "x" }, false, "pdf.js");
+sim("prefijo pdfjs citado pero carpeta ausente falla",
+  { ...BASE, "assets/index-aaa.js": `${BASE["assets/index-aaa.js"]} "assets/pdfjs/"` },
+  false, "pdfjs");
+sim("CSS de otra vista con el mismo primer segmento falla",
+  { ...BASE,
+    "assets/index-aaa.js": `${BASE["assets/index-aaa.js"]} "./Mi-Vista-bbb.js"`,
+    "assets/Mi-Vista-bbb.js": "vista",
+    "assets/Mi-Otra-viejo.css": ".p{}" },
+  false, "Mi-Otra-viejo.css");
+sim("CSS lazy de vista con guion en el nombre pasa",
+  { ...BASE,
+    "assets/index-aaa.js": `${BASE["assets/index-aaa.js"]} "./Mi-Vista-bbb.js"`,
+    "assets/Mi-Vista-bbb.js": "vista",
+    "assets/Mi-Vista-bbb.css": ".p{}" },
+  true);
+sim("asset citado con ruta absoluta que no existe falla",
+  { ...BASE, "assets/index-aaa.js": `${BASE["assets/index-aaa.js"]} "/assets/Fantasma-999.js"` },
+  false, "Fantasma-999.js");
+sim("asset citado concatenando dos cadenas que no existe falla",
+  { ...BASE, "assets/index-aaa.js": `${BASE["assets/index-aaa.js"]} "./Fantasma-"+"999.js"` },
+  false, "Fantasma-999.js");
 
 // --- 4 y 5. Contrato y lógica (fuentes al lado; en CI se avisa y se salta) ---
 const sources = contractSources();
@@ -139,12 +192,105 @@ if (!sources.present) {
     "sin cliente/servidor al lado (CI): se saltan alarma de contrato y lógica del cliente; " +
     "el chequeo de www/ sí ha corrido. En local deben correr (HS_REQUIRE_SOURCES=1 para exigirlo)";
   if (process.env.HS_REQUIRE_SOURCES === "1") ok(msg, false);
-  else aviso(msg);
+  else {
+    aviso(msg);
+    // Medio 1 de la 1.0.57: que el salto se vea en el resumen del job
+    // de CI, no solo en el log («suite en verde» en CI es solo www/).
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      appendFileSync(
+        process.env.GITHUB_STEP_SUMMARY,
+        "### Suite recortada en CI\n" +
+          "Sin cliente/servidor al lado: la alarma de contrato y la lógica del cliente " +
+          "NO han corrido aquí; solo el chequeo de `www/` y sus simulaciones. " +
+          "Antes de publicar, en local: `HS_REQUIRE_SOURCES=1 node tests/run.mjs`.\n",
+      );
+    }
+  }
 } else {
   const contract = checkContract();
   for (const n of contract.notes) console.log(`  · contrato: ${n}`);
   ok("alarma de contrato cliente↔servidor real", contract.errors.length === 0, contract.errors.join(" | "));
   for (const e of contract.errors) console.log(`  · ${e}`);
+
+  // Simulaciones de mutación de la alarma (alto 5, decisión 15): en
+  // copias temporales, nunca sobre las fuentes reales. Mutar un límite
+  // o una acción en la copia del servidor, o tocar fields.ts, tiene
+  // que hacer fallar la alarma; sin mutar, no debe dar errores de
+  // digest/regeneración (el marcador CONTRACT_VERSION, si sigue, es
+  // error aparte y ya lo dice la alarma real de arriba).
+  const contractSim = (name, mutate, mustMention) => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-contract-sim-"));
+    try {
+      const clientDir = join(dir, "client");
+      cpSync(sources.clientSrc, join(clientDir, "src"), { recursive: true });
+      cpSync(join(sources.clientSrc, "..", "scripts"), join(clientDir, "scripts"), {
+        recursive: true,
+      });
+      const serverCopy = join(dir, "actions.ts");
+      writeFileSync(serverCopy, readFileSync(sources.serverActions, "utf8"));
+      const ctx = { dir, clientSrc: join(clientDir, "src"), serverCopy };
+      const ready = mutate(ctx);
+      if (ready === false) {
+        ok(`simulación contrato: ${name}`, false, "no se ha podido preparar la mutación");
+        return;
+      }
+      const r = checkContract({
+        clientSrc: ctx.clientSrc,
+        serverActions: serverCopy,
+        nodeModulesDir: join(sources.clientSrc, "..", "..", "node_modules"),
+      });
+      if (mustMention) {
+        ok(
+          `simulación contrato: ${name}`,
+          r.errors.join(" ").includes(mustMention),
+          r.errors.join(" | ") || "sin errores",
+        );
+      } else {
+        const rest = r.errors.filter((e) => !e.startsWith("CONTRACT_VERSION"));
+        ok(`simulación contrato: ${name}`, rest.length === 0, rest.join(" | "));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  contractSim("copia sin mutar no da errores de digest/regeneración", () => true, "");
+  contractSim(
+    "límite mutado en la copia del servidor hace fallar la alarma",
+    ({ serverCopy }) => {
+      const text = readFileSync(serverCopy, "utf8");
+      const mutated = text.replace(
+        /(const nameField = [^;]*\.max\()(\d+)(\))/,
+        (m, a, n, b) => `${a}${Number(n) === 50 ? 51 : 50}${b}`,
+      );
+      if (mutated === text) return false;
+      writeFileSync(serverCopy, mutated);
+      return true;
+    },
+    "NO coincide con regenerarlo",
+  );
+  contractSim(
+    "acción renombrada en la copia del servidor hace fallar la alarma",
+    ({ serverCopy }) => {
+      const text = readFileSync(serverCopy, "utf8");
+      const mutated = text.replace("\n  getState: defineAction", "\n  getStateRenombrada: defineAction");
+      if (mutated === text) return false;
+      writeFileSync(serverCopy, mutated);
+      return true;
+    },
+    "getState",
+  );
+  contractSim(
+    "fields.ts tocado a mano hace fallar la alarma",
+    ({ clientSrc }) => {
+      const fieldsPath = join(clientSrc, "fields.ts");
+      const text = readFileSync(fieldsPath, "utf8");
+      const mutated = text.replace(/"maxLength": (\d+)/, (m, n) => `"maxLength": ${Number(n) + 1}`);
+      if (mutated === text) return false;
+      writeFileSync(fieldsPath, mutated);
+      return true;
+    },
+    "fields.ts NO coincide",
+  );
 
   try {
     const logic = await runLogicTests();
