@@ -53,11 +53,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkWww } from "./bundle-check.mjs";
 import { checkContract, contractSources } from "./contract-check.mjs";
 import { runLogicTests } from "./logic-tests.mjs";
-import { checkServerPublish } from "./server-publish-check.mjs";
+import {
+  checkServerPublish,
+  computeServerFingerprint,
+} from "./server-publish-check.mjs";
+import { runPublishPiecesTests } from "./publish-pieces-tests.mjs";
 import { runWorkflowSims } from "./workflow-sims.mjs";
 import { compareHealth } from "../scripts/check-health.mjs";
 
@@ -276,8 +280,36 @@ sim("asset citado concatenando tres cadenas que existe pasa",
         version: "1.0.0",
         dependencies: { "@hatch/space-sdk": "file:./vendor/space-sdk" },
       }),
-      "Dockerfile": "FROM oven/bun:1\nCOPY package.json bun.lock ./\nCOPY vendor ./vendor\nCOPY src ./src\nCOPY drizzle ./drizzle\n",
-      "bun.lock": "",
+      "Dockerfile": "FROM oven/bun:1\nCOPY package.json bun.lock ./\nCOPY vendor ./vendor\nCOPY src ./src\nCOPY drizzle ./drizzle\nCOPY tsconfig.json ./\n",
+      "bun.lock": "lockfile de mentira\n",
+      "tsconfig.json": "{}\n",
+      ".dockerignore": "node_modules\ndata\n.env\n.git\n",
+      "render.yaml":
+        "services:\n  - type: web\n    runtime: docker\n" +
+        "    dockerfilePath: ./Dockerfile\n    healthCheckPath: /health\n",
+      "scripts/check-server-publish.mjs": "// chequeo de mentira\n",
+      ".github/workflows/check-server.yml": [
+        "name: Comprobar servidor",
+        "on:",
+        "  pull_request:",
+        "  push:",
+        "    branches: [main]",
+        "permissions:",
+        "  contents: read",
+        "jobs:",
+        "  check:",
+        "    runs-on: ubuntu-latest",
+        "    permissions:",
+        "      contents: read",
+        "    steps:",
+        "      - uses: actions/checkout@v4.4.0",
+        "      - run: bun scripts/check-server-publish.mjs",
+        "      - run: bun install --frozen-lockfile",
+        "      - run: bun x tsc --noEmit",
+        "      - run: bun build src/server.ts --target=bun",
+        "      - run: docker build -t home-stuff-server-check .",
+        "",
+      ].join("\n"),
       "vendor/space-sdk/package.json": "{}",
       "src/server.ts": 'import { x } from "./thumbnails";\nconsole.log(x);\n',
       "src/thumbnails.ts": "export const x = 1;\n",
@@ -332,6 +364,110 @@ sim("asset citado concatenando tres cadenas que existe pasa",
     false,
     "bun.lock",
   );
+  // Medio 2 (1.0.60): sin render.yaml o sin .github/ el chequeo
+  // pasaba; ahora los archivos de publicación no se pueden olvidar.
+  serverSim(
+    "sin render.yaml falla (medio 2)",
+    (dir) => rmSync(join(dir, "render.yaml")),
+    false,
+    "render.yaml",
+  );
+  serverSim(
+    "sin el workflow del servidor falla (medio 2: ni correría CI)",
+    (dir) => rmSync(join(dir, ".github"), { recursive: true }),
+    false,
+    "check-server.yml",
+  );
+  serverSim(
+    "render.yaml sin healthCheckPath falla",
+    (dir) =>
+      writeFileSync(
+        join(dir, "render.yaml"),
+        "services:\n  - type: web\n    runtime: docker\n    dockerfilePath: ./Dockerfile\n",
+      ),
+    false,
+    "healthCheckPath",
+  );
+  serverSim(
+    "bun.lock vacío falla en local, no solo en CI (bajo 4)",
+    (dir) => writeFileSync(join(dir, "bun.lock"), ""),
+    false,
+    "bun.lock",
+  );
+  serverSim(
+    "require() de un archivo que falta falla (bajo 4)",
+    (dir) =>
+      writeFileSync(
+        join(dir, "src", "server.ts"),
+        'const x = require("./fantasma");\nconsole.log(x);\n',
+      ),
+    false,
+    "fantasma",
+  );
+  serverSim(
+    "import() con plantilla fija de un archivo que falta falla (bajo 4)",
+    (dir) =>
+      writeFileSync(
+        join(dir, "src", "server.ts"),
+        "const x = await import(`./fantasma`);\nconsole.log(x);\n",
+      ),
+    false,
+    "fantasma",
+  );
+  serverSim(
+    "COPY --from=<etapa> no es fuente del árbol y pasa (bajo 4)",
+    (dir) =>
+      writeFileSync(
+        join(dir, "Dockerfile"),
+        "FROM oven/bun:1 AS base\nFROM oven/bun:1\n" +
+          "COPY package.json bun.lock ./\nCOPY vendor ./vendor\n" +
+          "COPY src ./src\nCOPY drizzle ./drizzle\nCOPY tsconfig.json ./\n" +
+          "COPY --from=base /app/node_modules ./node_modules\n",
+      ),
+    true,
+  );
+  // Medio 4 (1.0.60) / decisión 7 (1.0.61): la estructura del
+  // workflow del servidor, no solo sus subcadenas.
+  const mutateWorkflow = (fn) => (dir) => {
+    const wfPath = join(dir, ".github", "workflows", "check-server.yml");
+    writeFileSync(wfPath, fn(readFileSync(wfPath, "utf8")));
+  };
+  serverSim(
+    "workflow con filtro de rutas falla (medio 4)",
+    mutateWorkflow((wf) => wf.replace("  pull_request:\n", "  pull_request:\n    paths: [\"src/**\"]\n")),
+    false,
+    "filtro de rutas",
+  );
+  serverSim(
+    "workflow sin disparador pull_request falla (medio 4)",
+    mutateWorkflow((wf) => wf.replace("  pull_request:\n", "")),
+    false,
+    "pull_request",
+  );
+  serverSim(
+    "workflow con continue-on-error falla (medio 4)",
+    mutateWorkflow((wf) => wf.replace("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    continue-on-error: true\n")),
+    false,
+    "continue-on-error",
+  );
+  serverSim(
+    "workflow con permisos de escritura falla (medio 4)",
+    mutateWorkflow((wf) => wf.replace("permissions:\n  contents: read\n", "permissions:\n  contents: write\n")),
+    false,
+    "permisos de escritura",
+  );
+  serverSim(
+    "workflow sin docker build falla (medio 4)",
+    mutateWorkflow((wf) => wf.replace("      - run: docker build -t home-stuff-server-check .\n", "")),
+    false,
+    "docker build",
+  );
+  serverSim(
+    "workflow con pieza sin fijar por versión exacta falla",
+    mutateWorkflow((wf) => wf.replace("actions/checkout@v4.4.0", "actions/checkout@v4")),
+    false,
+    "versión exacta",
+  );
   // Copias distintas: la de despliegue sin un archivo de la otra.
   {
     const a = serverFixture(null);
@@ -348,21 +484,33 @@ sim("asset citado concatenando tres cadenas que existe pasa",
       rmSync(b, { recursive: true, force: true });
     }
   }
-  // Puerta /health (decisión 9): versión y acciones exactas.
+  // Puerta /health (decisión 9 + huella de la decisión 6, 1.0.61):
+  // versión, acciones y huella exactas. El detalle (reintentos, CLI,
+  // huella que cambia al modificar un archivo existente) está en
+  // tests/publish-pieces-tests.mjs (sección 3e).
   ok(
-    "puerta /health: versión y acciones exactas pasan",
+    "puerta /health: versión, acciones y huella exactas pasan",
     compareHealth(
-      { ok: true, db: "postgres", version: "1.0.47", actions: 60 },
-      { version: "1.0.47", actions: 60 },
+      { ok: true, db: "postgres", version: "1.0.47", actions: 60, codeFingerprint: "0123456789ab" },
+      { version: "1.0.47", actions: 60, codeFingerprint: "0123456789ab" },
     ).length === 0,
   );
   ok(
-    "puerta /health: versión vieja o acciones distintas fallan",
+    "puerta /health: versión vieja, acciones distintas o huella distinta fallan",
     compareHealth(
-      { ok: true, db: "postgres", version: "1.0.46", actions: 59 },
-      { version: "1.0.47", actions: 60 },
-    ).length === 2,
+      { ok: true, db: "postgres", version: "1.0.46", actions: 59, codeFingerprint: "ffffffffffff" },
+      { version: "1.0.47", actions: 60, codeFingerprint: "0123456789ab" },
+    ).length === 3,
   );
+}
+
+// --- 3e. Red permanente de las piezas nuevas de publicación ---
+// Decisión 7 de la 1.0.61 (medio 4 del code review 1.0.60): huella,
+// puerta /health, build-client y actualizador ejecutados de verdad
+// con fixtures/fetch de mentira. Corre también en CI.
+{
+  const pieces = await runPublishPiecesTests();
+  for (const r of pieces) ok(`publicación: ${r.name}`, r.ok, r.detail);
 }
 
 // --- 4 y 5. Contrato y lógica (fuentes al lado; en CI se avisa y se salta) ---
@@ -432,6 +580,54 @@ if (!sources.present) {
         uses.every((u) => /@v\d+\.\d+\.\d+$/.test(u)),
       wfPath,
     );
+  }
+
+  // Huella del servidor (decisión 6, 1.0.61): la implementación TS
+  // que expone /health (src/code-fingerprint.ts, campo
+  // codeFingerprint) tiene que dar EXACTAMENTE la misma huella que
+  // la JS de la puerta sobre el árbol real, con el conjunto entero
+  // de la imagen. Si falta el módulo o calcula un conjunto
+  // reducido, esto sale rojo a propósito: publicar la app con una
+  // puerta que nunca cuadraría (o que no caza vendor/bun.lock) no
+  // vale. Módulo propuesto listo en
+  // verification-v1.0.61-builder/code-fingerprint.ts.
+  {
+    const fpModulePath = join(deployDir, "src", "code-fingerprint.ts");
+    const serverTsPath = join(deployDir, "src", "server.ts");
+    const serverTs = existsSync(serverTsPath) ? readFileSync(serverTsPath, "utf8") : "";
+    if (!existsSync(fpModulePath)) {
+      ok(
+        "huella del servidor: src/code-fingerprint.ts existe y /health expone codeFingerprint",
+        false,
+        "falta src/code-fingerprint.ts en la copia de despliegue (decisión 6, parte servidor; módulo propuesto en verification-v1.0.61-builder/code-fingerprint.ts)",
+      );
+    } else {
+      try {
+        const mod = await import("node:module");
+        if (typeof mod.stripTypeScriptTypes !== "function") {
+          throw new Error("sin stripTypeScriptTypes para importar el módulo TS de la huella");
+        }
+        const js = mod.stripTypeScriptTypes(readFileSync(fpModulePath, "utf8"));
+        const tmpDir = mkdtempSync(join(tmpdir(), "hs-fingerprint-ts-"));
+        let fpModule;
+        try {
+          const tmpModule = join(tmpDir, "code-fingerprint.mjs");
+          writeFileSync(tmpModule, js);
+          fpModule = await import(pathToFileURL(tmpModule).href);
+        } finally {
+          rmSync(tmpDir, { recursive: true, force: true });
+        }
+        const tsFingerprint = fpModule.computeServerFingerprint(deployDir).fingerprint;
+        const jsFingerprint = computeServerFingerprint(deployDir).fingerprint;
+        ok(
+          `huella del servidor: TS y JS coinciden sobre el árbol real (${jsFingerprint}) y /health expone codeFingerprint`,
+          tsFingerprint === jsFingerprint && serverTs.includes("codeFingerprint"),
+          `TS=${tsFingerprint} JS=${jsFingerprint} server.ts con codeFingerprint=${serverTs.includes("codeFingerprint")}`,
+        );
+      } catch (e) {
+        ok("huella del servidor: módulo TS importable y coincidente con la JS", false, e.message);
+      }
+    }
   }
 
   const contract = checkContract();
