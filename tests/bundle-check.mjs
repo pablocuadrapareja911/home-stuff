@@ -1,8 +1,9 @@
 // Chequeo de bundles de www/ (alto A2 + decisión 20 de Pablo, 1.0.57).
 //
 // UNA sola implementación, compartida por app y web: el workflow único
-// de publicación corre `node tests/run.mjs` en el job de la APK y en el
-// de Pages antes de publicar, y la suite usa este módulo. Ya no hay
+// de publicación corre `node tests/run.mjs` en el job check (puerta de
+// todo) y otra vez en pages antes de publicar la web, y la suite usa
+// este módulo. Ya no hay
 // greps de bundles en el YAML ni una regla distinta en cada sitio.
 //
 // Regla: grafo de ALCANZABILIDAD desde www/index.html, no «citado por

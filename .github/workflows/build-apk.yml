@@ -32,10 +32,21 @@ name: Publicar Home Stuff (APK + web)
 #    bundles en este YAML. (Antes también en build; sobraba, bajo 7
 #    del code review 1.0.58.)
 #  - «Publicada de verdad» exige la APK subida entera (decisión 13,
-#    1.0.59): asset app-debug.apk con state=uploaded y size>0 en una
-#    Release no borrador. Un asset a medias o de tamaño 0 cuenta como
-#    publicación incompleta reintentable del mismo commit, no como
-#    publicada. Tras crear la Release se vuelve a comprobar.
+#    1.0.59; completada en la 1.0.60, decisión 12): asset
+#    app-debug.apk con state=uploaded y size>0 en una Release no
+#    borrador, y tras crear la Release el tamaño del asset tiene que
+#    ser EXACTAMENTE el de la APK construida en esta ejecución (un
+#    asset equivocado o truncado no se da por publicado). Los
+#    borradores de Release se detectan listando las Releases
+#    (GET releases, que sí incluye borradores): el endpoint
+#    releases/tags/<tag> responde 404 para un borrador, así que
+#    antes un borrador con el tag de la versión era invisible y
+#    podía quedar huérfano. Un borrador del mismo commit cuenta
+#    como incompleta reintentable (se retira al reintentar); un
+#    borrador sin tag o de otro commit bloquea en voz alta para
+#    borrarlo a mano, sin publicar encima. Un asset a medias o de
+#    tamaño 0 cuenta como publicación incompleta reintentable del
+#    mismo commit, no como publicada.
 #  - Piezas de GitHub fijadas por versión exacta (decisión 16,
 #    1.0.59), dentro del mayor que ya se usaba: un cambio suyo no
 #    entra sin tocar este archivo a propósito. Al actualizar una,
@@ -140,78 +151,105 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Guarda de publicación (decisiones 16, 17 y 18 de Pablo, 1.0.58):
-          #  - Una versión ya publicada (tag + Release con app-debug.apk) no se
-          #    sustituye nunca: push termina en verde con aviso y no publica
-          #    nada; lanzamiento manual (workflow_dispatch) falla en voz alta,
-          #    porque quien lo lanza a mano quiere publicar y no debe creer que
-          #    ha publicado si no ha salido nada.
-          #  - Publicación incompleta (la web salió y la Release falló, decisión
-          #    17; o la APK quedó a medias, decisión 13): si el tag existe pero
-          #    la Release no tiene la APK entera, y el tag
-          #    apunta a ESTE commit, se reintenta tal cual, sin subir el número:
-          #    el job release retira ese tag/Release incompletos y crea la
-          #    Release buena sobre el mismo commit. Si el tag incompleto apunta
-          #    a otro commit, no se toca nada y se falla con instrucciones.
+          # Guarda de publicación (decisiones 16, 17 y 18 de Pablo, 1.0.58;
+          # APK entera decisión 13, 1.0.59; borradores decisión 12, 1.0.60):
+          #  - Una versión ya publicada (Release no borrador con
+          #    app-debug.apk subida entera) no se sustituye nunca: push
+          #    termina en verde con aviso y no publica nada; lanzamiento
+          #    manual (workflow_dispatch) falla en voz alta, porque quien
+          #    lo lanza a mano quiere publicar y no debe creer que ha
+          #    publicado si no ha salido nada.
+          #  - Publicación incompleta (la web salió y la Release falló,
+          #    decisión 17; o la APK quedó a medias): si el tag existe
+          #    pero la Release no tiene la APK entera, y el tag apunta a
+          #    ESTE commit, se reintenta tal cual, sin subir el número:
+          #    el job release retira ese tag/Release incompletos y crea
+          #    la Release buena sobre el mismo commit. Si el tag
+          #    incompleto apunta a otro commit, no se toca nada y se
+          #    falla con instrucciones.
+          #  - Borradores (decisión 12, 1.0.60): un borrador no tiene tag
+          #    creado y releases/tags/<tag> responde 404 para él, así
+          #    que se buscan listando las Releases (ese listado sí
+          #    incluye borradores para quien puede escribir). Un
+          #    borrador con el tag de esta versión y el tag apuntando a
+          #    este commit es incompleta reintentable; un borrador sin
+          #    tag o de otro commit bloquea en voz alta: hay que
+          #    borrarlo a mano, no se publica encima ni se deja huérfano.
           VERSION="${{ steps.version.outputs.version }}"
           ALREADY_PUBLISHED=false
           RESUME_INCOMPLETE=false
+          PUBLISHED_ID=""
+          DRAFT_ID=""
+          APK_STATE=none
+          APK_SIZE=0
+          if ! RELEASES_INFO=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"v$VERSION\") | (.id | tostring) + \" \" + (.draft | tostring) + \" \" + ([.assets[] | select(.name == \"app-debug.apk\") | .state + \" \" + (.size | tostring)] | first // \"none 0\")" 2>/tmp/gh-releases-err); then
+            echo "No se han podido listar las Releases; no se publica a ciegas." >&2
+            cat /tmp/gh-releases-err >&2
+            exit 1
+          fi
+          while read -r RID RDRAFT RSTATE RSIZE; do
+            [ -n "$RID" ] || continue
+            if [ "$RDRAFT" = "true" ]; then
+              DRAFT_ID="$RID"
+            else
+              PUBLISHED_ID="$RID"
+              APK_STATE="$RSTATE"
+              APK_SIZE="$RSIZE"
+            fi
+          done < <(printf '%s\n' "$RELEASES_INFO")
+          case "$APK_SIZE" in ''|*[!0-9]*) APK_SIZE=0 ;; esac
+          TAG_SHA=""
           if TAG_INFO=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" --jq '.object.sha + " " + .object.type' 2>/tmp/gh-guard-err); then
             TAG_SHA=$(echo "$TAG_INFO" | cut -d' ' -f1)
             TAG_TYPE=$(echo "$TAG_INFO" | cut -d' ' -f2)
             if [ "$TAG_TYPE" = "tag" ]; then
               TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_SHA" --jq '.object.sha')
             fi
-            # Decisión 13 (1.0.59): no basta que el asset figure; tiene
-            # que haber subido entero (state=uploaded, size>0) y la
-            # Release no puede ser borrador.
-            RELEASE_DRAFT=false
-            APK_STATE=none
-            APK_SIZE=0
-            if RELEASE_INFO=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '(.id | tostring) + " " + (.draft | tostring) + " " + ([.assets[] | select(.name == "app-debug.apk") | .state + " " + (.size | tostring)] | first // "none 0")' 2>/tmp/gh-release-err); then
-              RELEASE_DRAFT=$(echo "$RELEASE_INFO" | cut -d' ' -f2)
-              APK_STATE=$(echo "$RELEASE_INFO" | cut -d' ' -f3)
-              APK_SIZE=$(echo "$RELEASE_INFO" | cut -d' ' -f4)
-            elif grep -q "404" /tmp/gh-release-err; then
-              :
-            else
-              echo "No se ha podido comprobar la Release v$VERSION; no se publica a ciegas." >&2
-              cat /tmp/gh-release-err >&2
-              exit 1
-            fi
-            case "$APK_SIZE" in ''|*[!0-9]*) APK_SIZE=0 ;; esac
-            if [ "$RELEASE_DRAFT" = "false" ] && [ "$APK_STATE" = "uploaded" ] && [ "$APK_SIZE" -gt 0 ]; then
-                # Ya publicada de verdad (APK entera).
-                ALREADY_PUBLISHED=true
-                if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-                  echo "::error::La v$VERSION ya está publicada (tag y Release con APK): no se sustituye. Sube la versión en package.json y reconstruye www/ para publicar una nueva."
-                  echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
-                  echo "La v$VERSION ya estaba publicada y una versión publicada no se sustituye. Sube el número de versión para publicar." >> "$GITHUB_STEP_SUMMARY"
-                  exit 1
-                fi
-                echo "::warning::La v$VERSION ya está publicada (tag y Release con APK): NO se publica nada, ni APK ni web. Sube la versión en package.json y reconstruye www/ para publicar una nueva."
-                echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
-                echo "La v$VERSION ya estaba publicada (tag v$VERSION con su APK entera). App y web quedan como estaban. Para publicar, sube la versión en package.json." >> "$GITHUB_STEP_SUMMARY"
-            else
-                # Tag sin APK entera: publicación incompleta (decisión
-                # 17; asset a medias/tamaño 0/borrador también, decisión 13).
-                if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
-                  echo "::error::El tag v$VERSION existe sin APK entera en su Release (borrador=$RELEASE_DRAFT, asset=$APK_STATE, tamaño=$APK_SIZE), pero apunta a otro commit ($TAG_SHA) distinto del que se está publicando ($GITHUB_SHA). No se toca nada. Esto pasa si la web salió, la Release falló y luego main avanzó y se lanzó de nuevo (decisión 12): el reintento bueno era Re-run failed jobs en aquella ejecución. Ahora toca subir el número de versión, o retirar a mano esa Release/tag incompletos si sabes que nunca se publicó la APK entera."
-                  echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
-                  echo "La v$VERSION quedó incompleta en otro commit y main ya avanzó: no se toca nada. Sube el número de versión o retira a mano el tag/Release incompletos. Para la próxima: reintenta con Re-run failed jobs en la misma ejecución, sin lanzar de nuevo si ya hubo cambios." >> "$GITHUB_STEP_SUMMARY"
-                  exit 1
-                fi
-                RESUME_INCOMPLETE=true
-                echo "::warning::La v$VERSION quedó incompleta (tag sin APK entera: borrador=$RELEASE_DRAFT, asset=$APK_STATE, tamaño=$APK_SIZE; mismo commit): se reintenta la publicación tal cual, sin subir el número. La web ya publicada es de este mismo commit y la Release se creará sobre él."
-                echo "### Reintento de publicación incompleta" >> "$GITHUB_STEP_SUMMARY"
-                echo "La v$VERSION tenía tag pero no APK entera (la web salió y la Release falló o la subida quedó a medias). Se reintenta sin subir el número, sobre el mismo commit." >> "$GITHUB_STEP_SUMMARY"
-            fi
           elif grep -q "404" /tmp/gh-guard-err; then
-            echo "El tag v$VERSION no existe: se publica la v$VERSION."
+            TAG_SHA=""
           else
             echo "No se ha podido comprobar si el tag v$VERSION existe; no se publica a ciegas." >&2
             cat /tmp/gh-guard-err >&2
             exit 1
+          fi
+          if [ -n "$PUBLISHED_ID" ] && [ "$APK_STATE" = "uploaded" ] && [ "$APK_SIZE" -gt 0 ]; then
+            # Ya publicada de verdad (APK entera).
+            ALREADY_PUBLISHED=true
+            if [ -n "$DRAFT_ID" ]; then
+              echo "::warning::Además hay un borrador de Release con el tag v$VERSION (id $DRAFT_ID): no cuenta como publicada, pero conviene borrarlo a mano para que no confunda."
+            fi
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::La v$VERSION ya está publicada (tag y Release con APK): no se sustituye. Sube la versión en package.json y reconstruye www/ para publicar una nueva."
+              echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
+              echo "La v$VERSION ya estaba publicada y una versión publicada no se sustituye. Sube el número de versión para publicar." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            echo "::warning::La v$VERSION ya está publicada (tag y Release con APK): NO se publica nada, ni APK ni web. Sube la versión en package.json y reconstruye www/ para publicar una nueva."
+            echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
+            echo "La v$VERSION ya estaba publicada (tag v$VERSION con su APK entera). App y web quedan como estaban. Para publicar, sube la versión en package.json." >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$DRAFT_ID" ] && { [ -z "$TAG_SHA" ] || [ "$TAG_SHA" != "$GITHUB_SHA" ]; }; then
+            echo "::error::Hay un borrador de Release con el tag v$VERSION (id $DRAFT_ID) que no es de este commit: no se publica encima ni se borra solo. Borra ese borrador a mano en GitHub (Releases) y reintenta con Re-run failed jobs en esta misma ejecución."
+            echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
+            echo "Un borrador de Release con el tag v$VERSION bloquea la publicación. Bórralo a mano y reintenta en esta misma ejecución." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          elif [ -n "$TAG_SHA" ]; then
+            # Tag sin APK entera: publicación incompleta (decisión 17;
+            # asset a medias/tamaño 0/borrador también).
+            if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::El tag v$VERSION existe sin APK entera en su Release (borrador=$([ -n "$DRAFT_ID" ] && echo true || echo false), asset=$APK_STATE, tamaño=$APK_SIZE), pero apunta a otro commit ($TAG_SHA) distinto del que se está publicando ($GITHUB_SHA). No se toca nada. Esto pasa si la web salió, la Release falló y luego main avanzó y se lanzó de nuevo (decisión 12): el reintento bueno era Re-run failed jobs en aquella ejecución. Ahora toca subir el número de versión, o retirar a mano esa Release/tag incompletos si sabes que nunca se publicó la APK entera."
+              echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
+              echo "La v$VERSION quedó incompleta en otro commit y main ya avanzó: no se toca nada. Sube el número de versión o retira a mano el tag/Release incompletos. Para la próxima: reintenta con Re-run failed jobs en la misma ejecución, sin lanzar de nuevo si ya hubo cambios." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            RESUME_INCOMPLETE=true
+            echo "::warning::La v$VERSION quedó incompleta (tag sin APK entera: borrador=$([ -n "$DRAFT_ID" ] && echo true || echo false), asset=$APK_STATE, tamaño=$APK_SIZE; mismo commit): se reintenta la publicación tal cual, sin subir el número. La web ya publicada es de este mismo commit y la Release se creará sobre él."
+            echo "### Reintento de publicación incompleta" >> "$GITHUB_STEP_SUMMARY"
+            echo "La v$VERSION tenía tag pero no APK entera (la web salió y la Release falló o la subida quedó a medias). Se reintenta sin subir el número, sobre el mismo commit." >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$PUBLISHED_ID" ]; then
+            echo "::error::Hay una Release v$VERSION sin tag y sin APK entera (asset=$APK_STATE, tamaño=$APK_SIZE): estado raro, no se toca nada. Revisa esa Release a mano."
+            exit 1
+          else
+            echo "El tag v$VERSION no existe: se publica la v$VERSION."
           fi
           echo "already_published=$ALREADY_PUBLISHED" >> "$GITHUB_OUTPUT"
           echo "resume_incomplete=$RESUME_INCOMPLETE" >> "$GITHUB_OUTPUT"
@@ -408,55 +446,79 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Segunda comprobación justo antes de crear la Release (decisiones
-          # 16 y 17): si el tag apareció con su APK, no se sustituye nada. Si
-          # quedó incompleto (tag/Release sin APK) sobre ESTE commit —la web
-          # salió y la Release falló en un intento anterior—, se retira solo
-          # eso incompleto y la Release se crea de nuevo sobre el mismo commit
-          # (target_commitish), sin subir el número. Si apunta a otro commit,
-          # no se toca nada.
+          # Segunda comprobación justo antes de crear la Release
+          # (decisiones 16 y 17; borradores decisión 12, 1.0.60): si
+          # apareció una Release publicada con su APK entera, no se
+          # sustituye nada. Si quedó incompleta (tag/Release/borrador
+          # sin APK entera) sobre ESTE commit —la web salió y la
+          # Release falló en un intento anterior—, se retira solo eso
+          # incompleto y la Release se crea de nuevo sobre el mismo
+          # commit (target_commitish), sin subir el número. Un
+          # borrador sin tag o de otro commit, o un tag incompleto de
+          # otro commit, no se toca: se falla con instrucciones. Los
+          # borradores se buscan listando las Releases, porque
+          # releases/tags/<tag> responde 404 para un borrador.
           VERSION="${{ needs.check.outputs.version }}"
+          PUBLISHED_ID=""
+          DRAFT_ID=""
+          APK_STATE=none
+          APK_SIZE=0
+          if ! RELEASES_INFO=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"v$VERSION\") | (.id | tostring) + \" \" + (.draft | tostring) + \" \" + ([.assets[] | select(.name == \"app-debug.apk\") | .state + \" \" + (.size | tostring)] | first // \"none 0\")" 2>/tmp/gh-releases-err); then
+            echo "No se han podido listar las Releases; no se publica a ciegas." >&2
+            cat /tmp/gh-releases-err >&2
+            exit 1
+          fi
+          while read -r RID RDRAFT RSTATE RSIZE; do
+            [ -n "$RID" ] || continue
+            if [ "$RDRAFT" = "true" ]; then
+              DRAFT_ID="$RID"
+            else
+              PUBLISHED_ID="$RID"
+              APK_STATE="$RSTATE"
+              APK_SIZE="$RSIZE"
+            fi
+          done < <(printf '%s\n' "$RELEASES_INFO")
+          case "$APK_SIZE" in ''|*[!0-9]*) APK_SIZE=0 ;; esac
+          TAG_SHA=""
           if TAG_INFO=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" --jq '.object.sha + " " + .object.type' 2>/tmp/gh-guard-err); then
             TAG_SHA=$(echo "$TAG_INFO" | cut -d' ' -f1)
             TAG_TYPE=$(echo "$TAG_INFO" | cut -d' ' -f2)
             if [ "$TAG_TYPE" = "tag" ]; then
               TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_SHA" --jq '.object.sha')
             fi
-            RELEASE_ID=""
-            RELEASE_DRAFT=false
-            APK_STATE=none
-            APK_SIZE=0
-            if RELEASE_INFO=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '(.id | tostring) + " " + (.draft | tostring) + " " + ([.assets[] | select(.name == "app-debug.apk") | .state + " " + (.size | tostring)] | first // "none 0")' 2>/tmp/gh-release-err); then
-              RELEASE_ID=$(echo "$RELEASE_INFO" | cut -d' ' -f1)
-              RELEASE_DRAFT=$(echo "$RELEASE_INFO" | cut -d' ' -f2)
-              APK_STATE=$(echo "$RELEASE_INFO" | cut -d' ' -f3)
-              APK_SIZE=$(echo "$RELEASE_INFO" | cut -d' ' -f4)
-            elif ! grep -q "404" /tmp/gh-release-err; then
-              echo "No se ha podido comprobar la Release v$VERSION; no se publica a ciegas." >&2
-              cat /tmp/gh-release-err >&2
-              exit 1
-            fi
-            case "$APK_SIZE" in ''|*[!0-9]*) APK_SIZE=0 ;; esac
-            # Decisión 13: publicada de verdad solo con la APK entera.
-            if [ "$RELEASE_DRAFT" = "false" ] && [ "$APK_STATE" = "uploaded" ] && [ "$APK_SIZE" -gt 0 ]; then
-              echo "El tag v$VERSION ya existe con su APK entera: no se sustituye una versión publicada." >&2
-              exit 1
-            fi
-            if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
-              echo "El tag v$VERSION existe sin APK entera (borrador=$RELEASE_DRAFT, asset=$APK_STATE, tamaño=$APK_SIZE) pero apunta a otro commit ($TAG_SHA); no se toca nada. El reintento bueno era Re-run failed jobs en la ejecución que falló (decisión 12); ahora toca subir el número o retirar a mano lo incompleto." >&2
-              exit 1
-            fi
-            echo "Publicación incompleta de este mismo commit: se retira el tag/Release sin APK entera y se crea la Release buena."
-            if [ -n "$RELEASE_ID" ]; then
-              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
-            fi
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/v$VERSION"
           elif grep -q "404" /tmp/gh-guard-err; then
-            echo "El tag v$VERSION sigue libre."
+            TAG_SHA=""
           else
             echo "No se ha podido comprobar si el tag v$VERSION existe; no se publica a ciegas." >&2
             cat /tmp/gh-guard-err >&2
             exit 1
+          fi
+          if [ -n "$PUBLISHED_ID" ] && [ "$APK_STATE" = "uploaded" ] && [ "$APK_SIZE" -gt 0 ]; then
+            echo "La v$VERSION ya existe publicada con su APK entera: no se sustituye una versión publicada." >&2
+            exit 1
+          fi
+          if [ -n "$DRAFT_ID" ] && { [ -z "$TAG_SHA" ] || [ "$TAG_SHA" != "$GITHUB_SHA" ]; }; then
+            echo "Hay un borrador de Release con el tag v$VERSION (id $DRAFT_ID) que no es de este commit: no se publica encima ni se borra solo. Borra ese borrador a mano en GitHub (Releases) y reintenta con Re-run failed jobs en esta misma ejecución." >&2
+            exit 1
+          fi
+          if [ -n "$TAG_SHA" ]; then
+            if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "El tag v$VERSION existe sin APK entera (borrador=$([ -n "$DRAFT_ID" ] && echo true || echo false), asset=$APK_STATE, tamaño=$APK_SIZE) pero apunta a otro commit ($TAG_SHA); no se toca nada. El reintento bueno era Re-run failed jobs en la ejecución que falló (decisión 12); ahora toca subir el número o retirar a mano lo incompleto." >&2
+              exit 1
+            fi
+            echo "Publicación incompleta de este mismo commit: se retira el tag/Release/borrador sin APK entera y se crea la Release buena."
+            if [ -n "$PUBLISHED_ID" ]; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$PUBLISHED_ID"
+            fi
+            if [ -n "$DRAFT_ID" ]; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID"
+            fi
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/v$VERSION"
+          elif [ -n "$PUBLISHED_ID" ]; then
+            echo "Hay una Release v$VERSION sin tag y sin APK entera: estado raro, no se toca nada. Revisa esa Release a mano." >&2
+            exit 1
+          else
+            echo "El tag v$VERSION sigue libre."
           fi
 
       - name: Download APK artifact
@@ -480,11 +542,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Decisión 13 (1.0.59): la publicación solo se da por buena
-          # si la Release (no borrador) tiene app-debug.apk con
-          # state=uploaded y size>0. Si no, este job falla y el
+          # Decisión 13 (1.0.59), completada en la 1.0.60 (decisión
+          # 12): la publicación solo se da por buena si la Release
+          # (no borrador) tiene app-debug.apk con state=uploaded y
+          # tamaño EXACTAMENTE igual al de la APK construida en esta
+          # ejecución y descargada en este job. Antes bastaba
+          # size>0: un asset equivocado o truncado con estado
+          # uploaded pasaba. Si no cuadra, este job falla y el
           # resumen de abajo dice cómo reintentar sin subir el número.
           VERSION="${{ needs.check.outputs.version }}"
+          if [ ! -f app-debug.apk ]; then
+            echo "::error::No está la APK construida (app-debug.apk) en este job: no se puede verificar el tamaño exacto."
+            exit 1
+          fi
+          EXPECTED_SIZE=$(stat -c%s app-debug.apk)
+          case "$EXPECTED_SIZE" in ''|*[!0-9]*|0)
+            echo "::error::La APK construida tiene un tamaño raro ($EXPECTED_SIZE): no se da por publicada."
+            exit 1 ;;
+          esac
           for intento in 1 2 3 4 5 6; do
             RELEASE_DRAFT=true
             APK_STATE=none
@@ -495,14 +570,14 @@ jobs:
               APK_SIZE=$(echo "$RELEASE_INFO" | cut -d' ' -f3)
             fi
             case "$APK_SIZE" in ''|*[!0-9]*) APK_SIZE=0 ;; esac
-            if [ "$RELEASE_DRAFT" = "false" ] && [ "$APK_STATE" = "uploaded" ] && [ "$APK_SIZE" -gt 0 ]; then
-              echo "Release v$VERSION verificada: app-debug.apk subida entera ($APK_SIZE bytes)."
+            if [ "$RELEASE_DRAFT" = "false" ] && [ "$APK_STATE" = "uploaded" ] && [ "$APK_SIZE" -eq "$EXPECTED_SIZE" ]; then
+              echo "Release v$VERSION verificada: app-debug.apk subida entera, tamaño exacto ($APK_SIZE bytes, igual que la APK construida)."
               exit 0
             fi
-            echo "Intento $intento: la APK aún no consta entera (borrador=$RELEASE_DRAFT, asset=$APK_STATE, tamaño=$APK_SIZE)."
+            echo "Intento $intento: la APK aún no consta entera (borrador=$RELEASE_DRAFT, asset=$APK_STATE, tamaño=$APK_SIZE, esperado exacto=$EXPECTED_SIZE)."
             sleep 5
           done
-          echo "::error::La Release v$VERSION no tiene app-debug.apk subida entera (borrador=$RELEASE_DRAFT, asset=$APK_STATE, tamaño=$APK_SIZE): la versión NO se da por publicada."
+          echo "::error::La Release v$VERSION no tiene app-debug.apk subida entera con el tamaño exacto de la construida (borrador=$RELEASE_DRAFT, asset=$APK_STATE, tamaño=$APK_SIZE, esperado=$EXPECTED_SIZE): la versión NO se da por publicada."
           exit 1
 
       - name: Si la Release falla, cómo reintentar

@@ -8,18 +8,30 @@
 //     archivos, imágenes incluidas), lo citado existe, versión y
 //     endpoint en el bundle principal (tests/bundle-check.mjs). Es LA
 //     implementación compartida app/web: el workflow único la corre en
-//     el job de la APK y en el de Pages antes de publicar.
+//     el job check (puerta de todo) y otra vez en pages antes de
+//     publicar la web.
 //  3. Simulaciones del chequeo de bundles con fixtures temporales
 //     generadas aquí (pareja de chunks viejos que se citan, imagen
 //     vieja, CSS lazy legítimo, asset citado inexistente, bundle viejo
 //     tapando la versión, localhost legítimo vs endpoint local,
 //     endpoint solo /health, resto en assets/pdfjs/, CSS de otra vista
 //     con el mismo primer segmento, citado absoluto/concatenado).
+//  3c. Simulaciones del workflow de publicación con sus scripts
+//     exactos (tests/workflow-sims.mjs): guardas, borradores de
+//     Release, tamaño exacto de la APK y reintentos — medio 4 y
+//     decisión 12 de la 1.0.60. Corre también en CI.
+//  3d. Chequeo mecánico de publicación del servidor
+//     (tests/server-publish-check.mjs) con fixtures: un archivo
+//     importado que falta (caso thumbnails.ts), una migración sin
+//     su .sql y copias distintas deben hacerlo fallar. Corre
+//     también en CI; el árbol real se comprueba en 4.
 //  4. Alarma de contrato cliente↔servidor real (tests/contract-check.mjs):
 //     digest, regeneración en temporal comparada y conjuntos de
 //     acciones; con simulaciones de mutación en copias (límite cambiado
 //     en el servidor, acción renombrada, fields.ts tocado) que deben
-//     hacerla fallar — alto 5 / decisión 15 de la 1.0.58.
+//     hacerla fallar — alto 5 / decisión 15 de la 1.0.58. Y el árbol
+//     real del servidor: copias idénticas, imports cerrados, journal
+//     (alto de proceso / decisiones 8 y 9 de la 1.0.60).
 //  5. Lógica real del cliente (tests/logic-tests.mjs).
 //
 // 4 y 5 necesitan el cliente y el servidor al lado (workspace local).
@@ -45,6 +57,9 @@ import { fileURLToPath } from "node:url";
 import { checkWww } from "./bundle-check.mjs";
 import { checkContract, contractSources } from "./contract-check.mjs";
 import { runLogicTests } from "./logic-tests.mjs";
+import { checkServerPublish } from "./server-publish-check.mjs";
+import { runWorkflowSims } from "./workflow-sims.mjs";
+import { compareHealth } from "../scripts/check-health.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ENDPOINT_HOST = "home-stuff-server.onrender.com";
@@ -224,9 +239,10 @@ sim("asset citado concatenando tres cadenas que existe pasa",
         /release:\s*\n\s*needs: \[check, pages\]/.test(wf),
     );
     ok(
-      "«publicada» exige APK entera: state=uploaded y size>0 (decisión 13)",
+      "«publicada» exige APK entera y borradores detectados por listado (decisión 12, 1.0.60)",
       (wf.match(/APK_STATE" = "uploaded"/g) ?? []).length >= 3 &&
-        (wf.match(/APK_SIZE" -gt 0/g) ?? []).length >= 3,
+        (wf.match(/releases\?per_page=100/g) ?? []).length >= 2 &&
+        wf.includes('APK_SIZE" -eq "$EXPECTED_SIZE"'),
     );
     ok(
       "aviso de reintento: Re-run failed jobs en la misma ejecución, no relanzar si main avanzó (decisión 12)",
@@ -234,6 +250,119 @@ sim("asset citado concatenando tres cadenas que existe pasa",
         wf.includes("si ya hubo cambios (main avanzó"),
     );
   }
+}
+
+// --- 3c. Simulaciones del workflow con sus scripts exactos ---
+// Medio 4 del code review 1.0.59: la lógica de las guardas se ejecuta
+// de verdad (gh de mentira + jq real), no solo se buscan subcadenas.
+// Corre también en CI: el workflow está en este repo.
+{
+  const sims = runWorkflowSims();
+  for (const r of sims.results) ok(`workflow: ${r.name}`, r.ok, r.detail);
+}
+
+// --- 3d. Publicación del servidor: fixtures del chequeo mecánico ---
+// Alto de proceso de la 1.0.59 / decisión 8 de la 1.0.60: que un
+// archivo importado que falta (thumbnails.ts), una migración sin su
+// .sql o unas copias distintas hagan fallar el chequeo. Con fixtures
+// temporales, así que corre también en CI; el árbol real, en la
+// sección 4 con las fuentes al lado.
+{
+  const serverFixture = (mutate) => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-server-fixture-"));
+    const files = {
+      "package.json": JSON.stringify({
+        name: "fixture",
+        version: "1.0.0",
+        dependencies: { "@hatch/space-sdk": "file:./vendor/space-sdk" },
+      }),
+      "Dockerfile": "FROM oven/bun:1\nCOPY package.json bun.lock ./\nCOPY vendor ./vendor\nCOPY src ./src\nCOPY drizzle ./drizzle\n",
+      "bun.lock": "",
+      "vendor/space-sdk/package.json": "{}",
+      "src/server.ts": 'import { x } from "./thumbnails";\nconsole.log(x);\n',
+      "src/thumbnails.ts": "export const x = 1;\n",
+      "drizzle/0001_init.sql": "select 1;\n",
+      "drizzle/meta/_journal.json": JSON.stringify({
+        entries: [{ idx: 0, tag: "0001_init" }],
+      }),
+    };
+    for (const [rel, content] of Object.entries(files)) {
+      mkdirSync(join(dir, dirname(rel)), { recursive: true });
+      writeFileSync(join(dir, rel), content);
+    }
+    if (mutate) mutate(dir);
+    return dir;
+  };
+  const serverSim = (name, mutate, shouldPass, mustMention = "") => {
+    const dir = serverFixture(mutate);
+    try {
+      const r = checkServerPublish({ root: dir });
+      const pass = r.errors.length === 0;
+      ok(
+        `simulación servidor: ${name}`,
+        pass === shouldPass && (!mustMention || r.errors.join(" ").includes(mustMention)),
+        r.errors.join(" | ") || "sin errores",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  serverSim("árbol completo pasa", null, true);
+  serverSim(
+    "falta el archivo importado (caso thumbnails.ts) falla",
+    (dir) => rmSync(join(dir, "src", "thumbnails.ts")),
+    false,
+    "thumbnails",
+  );
+  serverSim(
+    "migración en el journal sin su .sql falla",
+    (dir) => rmSync(join(dir, "drizzle", "0001_init.sql")),
+    false,
+    "0001_init.sql",
+  );
+  serverSim(
+    ".sql fuera del journal falla",
+    (dir) => writeFileSync(join(dir, "drizzle", "0002_huerfana.sql"), "select 2;\n"),
+    false,
+    "0002_huerfana",
+  );
+  serverSim(
+    "fuente COPY del Dockerfile ausente falla",
+    (dir) => rmSync(join(dir, "bun.lock")),
+    false,
+    "bun.lock",
+  );
+  // Copias distintas: la de despliegue sin un archivo de la otra.
+  {
+    const a = serverFixture(null);
+    const b = serverFixture((dir) => rmSync(join(dir, "src", "thumbnails.ts")));
+    try {
+      const r = checkServerPublish({ root: a, compareDir: b });
+      ok(
+        "simulación servidor: copias distintas fallan",
+        r.errors.join(" ").includes("copias del servidor distintas"),
+        r.errors.join(" | ") || "sin errores",
+      );
+    } finally {
+      rmSync(a, { recursive: true, force: true });
+      rmSync(b, { recursive: true, force: true });
+    }
+  }
+  // Puerta /health (decisión 9): versión y acciones exactas.
+  ok(
+    "puerta /health: versión y acciones exactas pasan",
+    compareHealth(
+      { ok: true, db: "postgres", version: "1.0.47", actions: 60 },
+      { version: "1.0.47", actions: 60 },
+    ).length === 0,
+  );
+  ok(
+    "puerta /health: versión vieja o acciones distintas fallan",
+    compareHealth(
+      { ok: true, db: "postgres", version: "1.0.46", actions: 59 },
+      { version: "1.0.47", actions: 60 },
+    ).length === 2,
+  );
 }
 
 // --- 4 y 5. Contrato y lógica (fuentes al lado; en CI se avisa y se salta) ---
@@ -258,6 +387,53 @@ if (!sources.present) {
     }
   }
 } else {
+  // Árbol real del servidor (alto de proceso, decisiones 8 y 9):
+  // copias supabase/despliegue idénticas, imports cerrados, journal
+  // y Dockerfile completos, y el chequeo/workflow del repo del
+  // servidor idénticos a los de aquí (una sola implementación).
+  const deployDir =
+    process.env.HOME_STUFF_SERVER_DEPLOY_DIR?.trim() ||
+    join(ROOT, "..", "home-stuff-server-deploy");
+  const supabaseDir =
+    process.env.HOME_STUFF_SERVER_SUPABASE_DIR?.trim() ||
+    join(ROOT, "..", "home-stuff-server-supabase");
+  const serverCheck = checkServerPublish({
+    root: deployDir,
+    compareDir: supabaseDir,
+  });
+  for (const n of serverCheck.notes) console.log(`  · servidor: ${n}`);
+  ok(
+    "servidor publicable: copias idénticas, imports cerrados, journal completo",
+    serverCheck.errors.length === 0,
+    serverCheck.errors.join(" | "),
+  );
+  for (const e of serverCheck.errors) console.log(`  · ${e}`);
+  const localCheck = readFileSync(join(ROOT, "tests", "server-publish-check.mjs"), "utf8");
+  for (const [label, dir] of [
+    ["despliegue", deployDir],
+    ["supabase", supabaseDir],
+  ]) {
+    const scriptPath = join(dir, "scripts", "check-server-publish.mjs");
+    ok(
+      `chequeo del servidor (${label}) idéntico al de la suite`,
+      existsSync(scriptPath) && readFileSync(scriptPath, "utf8") === localCheck,
+      scriptPath,
+    );
+    const wfPath = join(dir, ".github", "workflows", "check-server.yml");
+    const wfText = existsSync(wfPath) ? readFileSync(wfPath, "utf8") : "";
+    const uses = [...wfText.matchAll(/^\s*-?\s*uses:\s*(\S+)\s*$/gm)].map((m) => m[1]);
+    ok(
+      `workflow de comprobación del servidor (${label}): existe, piezas exactas, tsc+build+docker`,
+      wfText.includes("bun x tsc --noEmit") &&
+        wfText.includes("bun build src/server.ts") &&
+        wfText.includes("docker build") &&
+        wfText.includes("check-server-publish.mjs") &&
+        uses.length > 0 &&
+        uses.every((u) => /@v\d+\.\d+\.\d+$/.test(u)),
+      wfPath,
+    );
+  }
+
   const contract = checkContract();
   for (const n of contract.notes) console.log(`  · contrato: ${n}`);
   ok("alarma de contrato cliente↔servidor real", contract.errors.length === 0, contract.errors.join(" | "));
