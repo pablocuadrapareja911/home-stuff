@@ -31,7 +31,11 @@ const SPACE_DIR =
   join(APK_DIR, "..", "ts-spaces", "home-stuff");
 const SDK_DIR = join(SPACE_DIR, "node_modules/@hatch/space-sdk/dist");
 const OUTDIR = join(APK_DIR, "www");
-const TMPDIR = join(APK_DIR, "www.tmp");
+// Temporal único por proceso (M5, 1.0.57): dos builds a la vez ya no
+// comparten www.tmp/ ni se pisan; cada uno construye en el suyo y el
+// intercambio final es renombrar (ver el final del script).
+const TMPDIR = join(APK_DIR, `www.tmp-${process.pid}-${Date.now()}`);
+const OLDDIR = join(APK_DIR, `www.old-${process.pid}-${Date.now()}`);
 // Endpoint del servidor al que apunta el cliente. Por defecto, el
 // Render de producción; se puede cambiar con la variable de entorno
 // RENDER_ENDPOINT (p. ej. para probar contra un servidor local sin
@@ -74,6 +78,22 @@ const CURRENT_APP_VERSION =
     : /^\d+(\.\d+)*$/.test(PACKAGE_VERSION)
       ? PACKAGE_VERSION
       : "";
+// Avisos ruidosos (M5): antes una BUILD_VERSION inválida caía en
+// silencio a la de package.json, y una distinta solo se imprimía al
+// final. Publicar con la versión o el endpoint que no tocan debe
+// verse en el momento, no descubrirse en el workflow o en el móvil.
+const PRODUCCION_ENDPOINT = "https://home-stuff-server.onrender.com/actions";
+if (BUILD_VERSION && !/^\d+(\.\d+)*$/.test(BUILD_VERSION)) {
+  console.warn(`\n*** AVISO: BUILD_VERSION="${BUILD_VERSION}" no es una versión válida; se usa la de package.json (${PACKAGE_VERSION || "ninguna"}). ***\n`);
+} else if (BUILD_VERSION && PACKAGE_VERSION && BUILD_VERSION !== PACKAGE_VERSION) {
+  console.warn(`\n*** AVISO: BUILD_VERSION=${BUILD_VERSION} NO coincide con package.json (${PACKAGE_VERSION}). Al publicar deben ser iguales o el actualizador avisará siempre. ***\n`);
+}
+if (!CURRENT_APP_VERSION) {
+  console.warn("\n*** AVISO: sin versión válida que incrustar; el actualizador tratará la instalada como desconocida. ***\n");
+}
+if (RENDER_ENDPOINT !== PRODUCCION_ENDPOINT) {
+  console.warn(`\n*** AVISO: el endpoint NO es el de producción (${RENDER_ENDPOINT}). Este www/ no se debe publicar tal cual. ***\n`);
+}
 
 const tailwindPlugin = (
   await import(join(SPACE_DIR, "node_modules/bun-plugin-tailwind/index.js"))
@@ -191,9 +211,9 @@ const platformVersion = await readFile(join(SPACE_DIR, "space.json"), "utf8")
   .then((t) => JSON.parse(t).platformVersion)
   .catch(() => 0);
 
-// Build atómico (1.0.56): se construye en www.tmp y solo se sustituye
-// www/ si todo sale bien; un fallo no deja la web a medias.
-await rm(TMPDIR, { force: true, recursive: true });
+// Build atómico (1.0.56, reforzado en M5): se construye en un temporal
+// único por proceso y solo se sustituye www/ si todo sale bien; un
+// fallo no deja la web a medias ni borra el www/ anterior.
 
 const result = await Bun.build({
   entrypoints: [join(SPACE_DIR, "client/index.html")],
@@ -288,15 +308,41 @@ await cp(
 );
 const indexPath = join(TMPDIR, "index.html");
 const indexHtml = await readFile(indexPath, "utf8");
+// M5: comprobar que el reemplazo del favicon ocurrió; si el
+// index.html del artefacto cambia esa línea, fallar en voz alta en
+// vez de publicar sin favicon en silencio.
+const FAVICON_NEEDLE = '<link rel="icon" href="data:," />';
+if (!indexHtml.includes(FAVICON_NEEDLE)) {
+  await rm(TMPDIR, { force: true, recursive: true });
+  throw new Error(
+    `build-client: no se encontró ${FAVICON_NEEDLE} en el index.html construido; ` +
+      "el favicon no se ha podido poner. Revisa el index.html del artefacto.",
+  );
+}
 await Bun.write(
   indexPath,
   indexHtml.replace(
-    '<link rel="icon" href="data:," />',
+    FAVICON_NEEDLE,
     '<link rel="icon" href="./favicon.png" />\n    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />',
   ),
 );
 
-await rm(OUTDIR, { force: true, recursive: true });
-await rename(TMPDIR, OUTDIR);
+// Intercambio sin ventana sin www/ (M5): renombrar www -> www.old-<pid>
+// y el temporal -> www, y solo entonces borrar el viejo. Antes era
+// rm(www) y luego rename: si el proceso moría entre ambos, no quedaba
+// www/. Si el segundo renombrado falla, se restaura el anterior.
+let movedOld = false;
+try {
+  await rename(OUTDIR, OLDDIR).then(
+    () => { movedOld = true; },
+    (e) => { if (e.code !== "ENOENT") throw e; },
+  );
+  await rename(TMPDIR, OUTDIR);
+} catch (e) {
+  if (movedOld) await rename(OLDDIR, OUTDIR).catch(() => {});
+  await rm(TMPDIR, { force: true, recursive: true }).catch(() => {});
+  throw e;
+}
+if (movedOld) await rm(OLDDIR, { force: true, recursive: true });
 console.log(`OK: bundle en ${OUTDIR} (versión ${CURRENT_APP_VERSION}, endpoint ${RENDER_ENDPOINT})`);
 for (const o of result.outputs) console.log(`  ${o.path} (${o.size} bytes)`);

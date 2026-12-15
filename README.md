@@ -14,21 +14,35 @@ pueden preparar. Cuando un producto baja al 20 % (configurable) aparece en
 Este es el único repositorio de Home Stuff. Contiene la app web (`www/`)
 empaquetada con [Capacitor](https://capacitorjs.com/) para Android.
 
-- `www/index.html` — la app web completa (un solo archivo, sin servidor).
+- `www/` — la app web construida (`index.html` + `assets/`), la misma
+  para la web y para la APK.
 - `capacitor.config.ts` — configuración de Capacitor (`com.homestuff.app`).
-- `.github/workflows/build-apk.yml` — compilación automática de la APK.
+- `.github/workflows/build-apk.yml` — publicación automática única:
+  APK y web al unísono (ver abajo). No hay otro workflow de publicación.
+- `tests/run.mjs` — suite fija (`npm test`): chequeo de bundles de
+  `www/` por alcanzabilidad desde `index.html`, alarma de contrato
+  cliente↔servidor real y lógica del cliente. El workflow la corre
+  antes de publicar la APK y antes de publicar la web.
 
 ## Cómo se construye la APK
 
-Cada push a la rama `main` dispara el workflow **Build APK** en GitHub
-Actions, que instala Node 22, Java 21 y el Android SDK, añade la plataforma
-Android con Capacitor y construye una APK debug (`assembleDebug`, firmada
-con el keystore estable desde la v1.0.33, para que las actualizaciones se
-instalen encima sin desinstalar).
+Cada push a la rama `main` que toque lo publicado (`www/`,
+`package.json`, el workflow, `scripts/`, `tests/`, recursos…) dispara el
+workflow **Publicar Home Stuff (APK + web)** en GitHub Actions; un push
+solo de documentación no reconstruye nada. El workflow instala Node 22,
+Java 21 y el Android SDK, añade la plataforma Android con Capacitor y
+construye una APK debug (`assembleDebug`, firmada con el keystore
+estable desde la v1.0.33, para que las actualizaciones se instalen
+encima sin desinstalar).
 
 La app web (`www/`) se construye en local con `bun ./build-client.mjs`
-desde el artefacto. Ese script incrusta la **versión instalada** que usa
-el actualizador dentro de la app para decidir si hay una versión nueva.
+desde el artefacto (el artefacto declara `packageManager: bun@1.3.10`
+en su `package.json`; usa esa versión de Bun o una compatible). Ese
+script incrusta la **versión instalada** que usa el actualizador
+dentro de la app para decidir si hay una versión nueva, construye en un
+temporal único por proceso y solo sustituye `www/` si todo sale bien,
+avisando en voz alta si `BUILD_VERSION` no coincide con `package.json`
+o si el endpoint no es el de producción.
 
 ### Manifiesto Android (S-5)
 
@@ -61,33 +75,52 @@ porque sin ella ninguna versión futura podrá actualizarse encima.
 ## Cómo se publica una versión nueva (app y web al unísono)
 
 La web y la APK salen SIEMPRE del mismo `www/` commiteado, y el tag de
-la Release sale del `package.json` commiteado. Para publicar, en este
-orden exacto:
+la Release sale del `package.json` commiteado. Hay UN solo workflow
+(`.github/workflows/build-apk.yml`) con jobs dependientes
+`check -> build (APK) -> pages (web) -> release (APK)`: si el chequeo o
+la APK fallan, no sale ni web ni Release; la web va antes que la
+Release para poder reintentar si Pages falla (aún no hay tag), y la
+Release cierra la publicación. Ambos jobs de publicación corren
+`node tests/run.mjs` antes de publicar.
 
-1. **Subir la versión en `package.json`** (p. ej. de `1.0.25` a `1.0.26`).
+**Una versión ya publicada no se sustituye nunca**: si el tag
+`v<package.json>` ya existe, el workflow no publica nada (ni APK ni
+web) y termina en verde con un aviso bien visible. Para publicar hay
+que subir el número de versión.
+
+Para publicar, en este orden exacto:
+
+1. **Subir la versión en `package.json` y `package-lock.json`**
+   (p. ej. de `1.0.56` a `1.0.57`).
 2. **Reconstruir `www/` con esa versión** (desde el artefacto):
    ```sh
    cd ~/workspace/ts-spaces/home-stuff
-   BUILD_VERSION=v1.0.26 bun ~/workspace/home-stuff-apk/build-client.mjs
+   BUILD_VERSION=v1.0.57 bun ~/workspace/home-stuff-apk/build-client.mjs
    ```
-   `BUILD_VERSION` tiene que ser igual a la versión de `package.json`.
-   Si no se pasa, el script usa `package.json` como respaldo, pero
-   conviene pasarla explícita para que no haya dudas.
-3. **Comprobar que el bundle lleva la versión nueva**:
+   `BUILD_VERSION` tiene que ser igual a la versión de `package.json`
+   (el script avisa en voz alta si no).
+3. **Correr la suite fija en local** (con el cliente y el servidor al
+   lado, para que también corran la alarma de contrato y la lógica):
    ```sh
-   grep -r -F '"1.0.26"' ~/workspace/home-stuff-apk/www/assets/*.js
+   cd ~/workspace/home-stuff-apk
+   HS_REQUIRE_SOURCES=1 node tests/run.mjs
    ```
-4. **Hacer commit de `package.json` y de `www/` juntos y push a `main`**.
-   El workflow hace el resto: lee la versión de `package.json`, comprueba
-   que el bundle la lleva incrustada (si no, falla ANTES de crear la
-   Release), construye la APK y crea la Release `v1.0.26` con el archivo
-   `app-debug.apk`. La web (GitHub Pages) se publica desde el mismo
-   `www/`, así que app y web van al unísono.
-5. **Si el workflow falla en la comprobación de versión**, es que el
-   `www/` commiteado no se reconstruyó con la versión nueva: repetir
-   los pasos 2-4.
+   Debe salir todo en verde: `www/` alcanzable desde `index.html` sin
+   restos, versión y endpoint en el bundle principal, contrato y
+   lógica. Si el bundle no lleva la versión nueva, es que `www/` no se
+   reconstruyó: repetir el paso 2.
+4. **Hacer commit y push a `main` de todo junto**: `www/`,
+   `package.json`, `package-lock.json` y, si cambiaron,
+   `.github/workflows/build-apk.yml`, `tests/`, `build-client.mjs`,
+   `scripts/`, `capacitor.config.ts`, `resources/` y `updater.ts`.
+   El workflow hace el resto: comprueba que el tag de esa versión no
+   existe, corre la suite, construye la APK, publica la web (GitHub
+   Pages) desde el mismo `www/` y crea la Release `v1.0.57` con
+   `app-debug.apk`.
+5. **Si el workflow avisa de que la versión ya está publicada**, no se
+   ha publicado nada: sube el número de versión (paso 1) y repite.
 
-Dos pushes seguidos no crean dos Releases: el workflow tiene
+Dos pushes seguidos no crean dos publicaciones: el workflow tiene
 `concurrency: build-apk` y el segundo espera a que termine el primero.
 
 La APK se puede descargar de dos formas:

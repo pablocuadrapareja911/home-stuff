@@ -3,3 +3,9 @@ android/
 dist/
 *.log
 .DS_Store
+*.apk
+verification-*/
+brief-*.md
+*-state.json
+www.tmp*/
+www.old*/

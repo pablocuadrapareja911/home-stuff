@@ -22,5 +22,5 @@
     "sync": "npx cap sync android",
     "test": "node tests/run.mjs"
   },
-  "version": "1.0.56"
+  "version": "1.0.57"
 }
