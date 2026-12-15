@@ -10,18 +10,25 @@
 // escriben a mano: salen de la copia local del servidor
 // (package.json, las acciones de src/actions.ts y la huella de todo
 // lo que entra en la imagen: src/, drizzle/, vendor/, package.json,
-// bun.lock, tsconfig.json).
+// bun.lock, tsconfig.json y, desde la decisión 5 de la 1.0.62,
+// también Dockerfile y render.yaml, que el Dockerfile copia dentro
+// de la imagen justo para que entren en la huella). Si lo esperado
+// sale de la copia local, antes se corre además el chequeo de árbol
+// completo sobre esa copia (workflow no apagable, plan: free,
+// Dockerfile con sus líneas clave): publicar la app con el árbol
+// del servidor mal, aunque /health cuadrara, tampoco vale.
 //
 // La huella caza el olvido que la versión y las acciones no cazan
-// (medio 2 del code review 1.0.60): olvidar subir la MODIFICACIÓN
-// de un archivo que ya existía (p. ej. src/thumbnails.ts) con
+// (medio 2 del code review 1.0.60; medio 3 del de la 1.0.61):
+// olvidar subir la MODIFICACIÓN de un archivo que ya existía
+// (p. ej. src/thumbnails.ts, el Dockerfile o render.yaml) con
 // package.json sí actualizado. El árbol subido compila, /health
 // diría la versión y las acciones nuevas, pero la huella del
 // servidor desplegado no cuadraría con la de la copia local y esta
-// puerta no dejaría publicar la app. Lo que no entra en la imagen
-// (render.yaml, Dockerfile, .github/, scripts/) no puede ir en la
-// huella: lo cubren el chequeo de árbol completo, el diff completo
-// y check-server obligatorio en la protección de rama.
+// puerta no dejaría publicar la app. Lo que sigue fuera de la
+// imagen (.github/, scripts/) no puede ir en la huella: lo cubren
+// el chequeo de árbol completo, el diff completo y check
+// obligatorio en la protección de rama (decisión 3 de la 1.0.62).
 //
 // Uso (desde home-stuff-apk, tras el despliegue del servidor):
 //   node scripts/check-health.mjs
@@ -35,11 +42,16 @@
 // Reintenta mientras Render despierta/despliega (por defecto 30
 // intentos cada 10 s ≈ 5 min; --attempts y --delay-ms para cambiar).
 // Sale con código 1 si no cuadra: entonces NO se publica la app.
-// Si /health dice que el email no está configurado o que las fotos
-// no van a Supabase Storage, avisa en voz alta pero no bloquea
-// (bajo 9: perder esa configuración en el despliegue se vería al
-// usarlo; el aviso es para mirarlo antes de publicar, no para
-// frenar una publicación que por lo demás cuadra).
+// Si /health dice que el email no está configurado, que las fotos
+// no van a Supabase Storage o que no hay generador de miniaturas
+// (imageEncoder distinto de "bun"/"sharp": bajo 5 del code review
+// 1.0.61, decisión 4 de la 1.0.62), avisa en voz alta pero no
+// bloquea por sí solo: perder esa configuración en el despliegue se
+// vería al usarlo; el aviso es para mirarlo antes de publicar. Con
+// el generador, el procedimiento escrito manda no publicar la app
+// hasta resolverlo o aceptarlo en voz alta (ver README, «Servidor
+// primero»): el aviso de esta puerta es el recordatorio mecánico,
+// ya no depende de acordarse de leer el log de Render.
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -50,7 +62,10 @@ import { fileURLToPath } from "node:url";
 // no calculen huellas distintas. La copia TS del servidor
 // (la que expone /health como codeFingerprint) la compara la
 // suite de la app contra esta, sobre el árbol real y fixtures.
-import { computeServerFingerprint } from "../tests/server-publish-check.mjs";
+import {
+  checkServerPublish,
+  computeServerFingerprint,
+} from "../tests/server-publish-check.mjs";
 
 export { computeServerFingerprint };
 
@@ -126,6 +141,22 @@ export function healthWarnings(health) {
     warnings.push(
       `/health storage=${health.storage}, se esperaba "supabase": las fotos ` +
         "no irían a Supabase Storage (revisar la configuración en Render)",
+    );
+  }
+  // Bajo 5 del code review 1.0.61 (decisión 4 de la 1.0.62): el
+  // generador de miniaturas se veía en /health y en el log, pero la
+  // puerta no lo miraba y daba «se puede publicar» con
+  // imageEncoder: null. Aviso en voz alta, sin bloquear por sí
+  // solo, como email/storage; el procedimiento manda no publicar
+  // la app hasta resolverlo o aceptarlo en voz alta.
+  if (health.imageEncoder !== "bun" && health.imageEncoder !== "sharp") {
+    warnings.push(
+      `/health imageEncoder=${health.imageEncoder ?? "ausente"}, se esperaba ` +
+        `"bun" o "sharp": el servidor desplegado NO tiene generador de ` +
+        "miniaturas (las listas seguirían con la foto grande y los formatos " +
+        "raros se rechazarían). Mirar el log de arranque de Render " +
+        "(«generador disponible» / «SIN generador») y no publicar la app " +
+        "hasta resolverlo o aceptarlo en voz alta",
     );
   }
   return warnings;
@@ -258,6 +289,20 @@ async function main() {
       );
       process.exit(1);
     }
+    // Decisión 5 de la 1.0.62: la puerta también exige el árbol
+    // local entero (workflow no apagable en silencio, render.yaml
+    // con plan: free, Dockerfile con sus líneas clave y su COPY de
+    // cada raíz de la huella). Es el mismo chequeo que corre en el
+    // CI del servidor; repetirlo aquí hace que publicar la app no
+    // dependa de que la protección de rama ya esté activada.
+    const tree = checkServerPublish({ root: serverDir });
+    if (tree.errors.length) {
+      console.error(
+        `\nFALLO chequeo de árbol del servidor (${serverDir}): NO publicar la app.`,
+      );
+      for (const e of tree.errors) console.error(`  · ${e}`);
+      process.exit(1);
+    }
     expected = expectedFromServerDir(serverDir);
   }
   console.log(
@@ -276,7 +321,9 @@ async function main() {
   for (const w of result.warnings) console.warn(`AVISO (no bloquea): ${w}`);
   console.log(
     `OK /health: versión ${result.health.version}, ${result.health.actions} acciones, ` +
-      `huella ${result.health.codeFingerprint}, db ${result.health.db}. Se puede publicar la app.`,
+      `huella ${result.health.codeFingerprint}, db ${result.health.db}, ` +
+      `generador de miniaturas ${result.health.imageEncoder ?? "SIN generador"}. ` +
+      `Se puede publicar la app.`,
   );
 }
 
