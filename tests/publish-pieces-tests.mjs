@@ -72,7 +72,8 @@ export async function runPublishPiecesTests() {
       "drizzle/0001_init.sql": "select 1;\n",
       "drizzle/meta/_journal.json": JSON.stringify({ entries: [{ idx: 0, tag: "0001_init" }] }),
       "vendor/space-sdk/index.ts": "export const sdk = 1;\n",
-      "render.yaml": "services: []\n",
+      "Dockerfile": "FROM oven/bun:1\nCOPY Dockerfile render.yaml ./\n",
+      "render.yaml": "services:\n  - type: web\n    name: home-stuff-server\n    plan: free\n",
     };
     for (const [rel, content] of Object.entries(files)) {
       mkdirSync(join(dir, dirname(rel)), { recursive: true });
@@ -90,13 +91,15 @@ export async function runPublishPiecesTests() {
     }
   };
   const base = fingerprintOf(null);
-  await t("huella: 12 hex y cubre toda la imagen (src, drizzle, vendor, package.json, bun.lock, tsconfig)", () =>
+  await t("huella: 12 hex y cubre toda la imagen (src, drizzle, vendor, package.json, bun.lock, tsconfig, Dockerfile, render.yaml)", () =>
     /^[0-9a-f]{12}$/.test(base.fingerprint) &&
     eq(base.files, [
+      "Dockerfile",
       "bun.lock",
       "drizzle/0001_init.sql",
       "drizzle/meta/_journal.json",
       "package.json",
+      "render.yaml",
       "src/server.ts",
       "src/thumbnails.ts",
       "tsconfig.json",
@@ -124,9 +127,24 @@ export async function runPublishPiecesTests() {
       writeFileSync(join(dir, "src", "miniaturas.ts"), readFileSync(join(dir, "src", "thumbnails.ts")));
       rmSync(join(dir, "src", "thumbnails.ts"));
     }).fingerprint !== base.fingerprint);
-  await t("huella: lo de fuera de la imagen (render.yaml) no entra — residual documentado, lo cubre el chequeo de árbol", () =>
-    fingerprintOf((dir) => writeFileSync(join(dir, "render.yaml"), "services: [otro]\n"))
-      .fingerprint === base.fingerprint);
+  await t("huella: Dockerfile y render.yaml SÍ entran (decisión 5, medio 3: olvidar su modificación la cambia)", () =>
+    fingerprintOf((dir) =>
+      writeFileSync(join(dir, "render.yaml"), "services:\n  - type: web\n    name: home-stuff-server\n    plan: starter\n"),
+    ).fingerprint !== base.fingerprint &&
+    fingerprintOf((dir) =>
+      writeFileSync(join(dir, "Dockerfile"), "FROM oven/bun:1.0.0\nCOPY Dockerfile render.yaml ./\n"),
+    ).fingerprint !== base.fingerprint);
+  await t("huella: src/data/, vendor/node_modules/ y src/.env entran (bajo 4: exclusiones solo en la raíz)", () =>
+    fingerprintOf((dir) => {
+      mkdirSync(join(dir, "src", "data"), { recursive: true });
+      writeFileSync(join(dir, "src", "data", "extra.ts"), "export const e = 1;\n");
+    }).fingerprint !== base.fingerprint &&
+    fingerprintOf((dir) => {
+      mkdirSync(join(dir, "vendor", "node_modules", "x"), { recursive: true });
+      writeFileSync(join(dir, "vendor", "node_modules", "x", "index.js"), "x\n");
+    }).fingerprint !== base.fingerprint &&
+    fingerprintOf((dir) => writeFileSync(join(dir, "src", ".env"), "X=1\n"))
+      .fingerprint !== base.fingerprint);
   await t("huella: raíz ausente no explota y da una huella distinta (marcador MISSING)", () =>
     fingerprintOf((dir) => rmSync(join(dir, "vendor"), { recursive: true })).fingerprint !==
     base.fingerprint);
@@ -136,6 +154,7 @@ export async function runPublishPiecesTests() {
   const goodHealth = {
     ok: true, db: "postgres", version: "1.0.48", actions: 60,
     codeFingerprint: "0123456789ab", email: true, storage: "supabase",
+    imageEncoder: "bun",
   };
   await t("puerta /health: versión, acciones y huella exactas pasan", () =>
     compareHealth(goodHealth, expected).length === 0);
@@ -154,6 +173,18 @@ export async function runPublishPiecesTests() {
     compareHealth({ ...goodHealth, email: false, storage: "local" }, expected).length === 0 &&
     healthWarnings({ ...goodHealth, email: false, storage: "local" }).length === 2 &&
     healthWarnings(goodHealth).length === 0);
+  await t("puerta /health: sin generador de miniaturas avisa en voz alta y no bloquea (bajo 5, decisión 4)", () => {
+    const sinGenerador = { ...goodHealth, imageEncoder: null };
+    const warnings = healthWarnings(sinGenerador);
+    return (
+      compareHealth(sinGenerador, expected).length === 0 &&
+      warnings.length === 1 &&
+      warnings[0].includes("imageEncoder") &&
+      warnings[0].includes("no publicar la app") &&
+      healthWarnings({ ...goodHealth, imageEncoder: "sharp" }).length === 0 &&
+      healthWarnings({ ...goodHealth, imageEncoder: undefined }).length === 1
+    );
+  });
 
   // --- Puerta /health: argumentos (bajo 9: nada de NaN confuso) ---
   await t("puerta /health: --version sin --actions/--fingerprint es error claro, no NaN", () => {
@@ -236,6 +267,104 @@ export async function runPublishPiecesTests() {
       ) || `bien=${bien.code} vieja=${vieja.code} huella=${huellaMala.code}`;
     } finally {
       server.close();
+    }
+  });
+
+  // --- CLI de check-health con --server-dir: la puerta exige el
+  // árbol local entero (decisión 5 de la 1.0.62), no solo /health.
+  await t("CLI check-health --server-dir: plan de pago en render.yaml frena aunque /health cuadre; árbol sano pasa", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-health-tree-"));
+    const files = {
+      "package.json": JSON.stringify({ name: "fixture", version: "1.0.48" }),
+      "bun.lock": "lockfile de mentira\n",
+      "tsconfig.json": "{}\n",
+      ".dockerignore": "node_modules\ndata\n.env\n.git\n",
+      "Dockerfile":
+        "FROM oven/bun:1\nCOPY package.json bun.lock ./\nCOPY vendor ./vendor\n" +
+        "RUN bun install --production --frozen-lockfile\nCOPY src ./src\n" +
+        "COPY drizzle ./drizzle\nCOPY tsconfig.json ./\n" +
+        "COPY Dockerfile render.yaml ./\nCMD [\"bun\", \"run\", \"src/server.ts\"]\n",
+      "render.yaml":
+        "services:\n  - type: web\n    name: home-stuff-server\n" +
+        "    runtime: docker\n    dockerfilePath: ./Dockerfile\n" +
+        "    plan: free\n    healthCheckPath: /health\n",
+      "scripts/check-server-publish.mjs": "// chequeo de mentira\n",
+      ".github/workflows/check-server.yml": [
+        "name: Comprobar servidor",
+        "on:",
+        "  pull_request:",
+        "  push:",
+        "    branches: [main]",
+        "  workflow_dispatch:",
+        "permissions:",
+        "  contents: read",
+        "jobs:",
+        "  check:",
+        "    runs-on: ubuntu-latest",
+        "    permissions:",
+        "      contents: read",
+        "    steps:",
+        "      - uses: actions/checkout@v4.4.0",
+        "        with:",
+        "          persist-credentials: false",
+        "      - run: bun scripts/check-server-publish.mjs",
+        "      - run: bun install --frozen-lockfile",
+        "      - run: bun x tsc --noEmit",
+        "      - run: bun build src/server.ts --target=bun",
+        "      - run: docker build -t home-stuff-server-check .",
+        "",
+      ].join("\n"),
+      "vendor/space-sdk/package.json": "{}",
+      "src/server.ts": "console.log('servidor');\n",
+      "src/actions.ts": "export const actions = {\n  getState: defineAction({}),\n};\n",
+      "drizzle/0001_init.sql": "select 1;\n",
+      "drizzle/meta/_journal.json": JSON.stringify({
+        entries: [{ idx: 0, tag: "0001_init" }],
+      }),
+    };
+    for (const [rel, content] of Object.entries(files)) {
+      mkdirSync(join(dir, dirname(rel)), { recursive: true });
+      writeFileSync(join(dir, rel), content);
+    }
+    const health = {
+      ok: true, db: "postgres", version: "1.0.48", actions: 1,
+      codeFingerprint: computeServerFingerprint(dir).fingerprint,
+      email: true, storage: "supabase", imageEncoder: "bun",
+    };
+    const server = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(health));
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const url = `http://127.0.0.1:${server.address().port}/health`;
+      const cli = () =>
+        execFileAsync(
+          process.execPath,
+          [join(ROOT, "scripts", "check-health.mjs"), "--url", url,
+           "--server-dir", dir, "--attempts", "1", "--delay-ms", "0"],
+          { timeout: 30_000 },
+        ).then(
+          ({ stdout }) => ({ code: 0, out: stdout }),
+          (e) => ({ code: e.code, out: `${e.stdout ?? ""}${e.stderr ?? ""}` }),
+        );
+      const sano = await cli();
+      // Plan de pago: la huella local cambiaría con render.yaml,
+      // pero la puerta debe frenar por el árbol antes de comparar.
+      writeFileSync(
+        join(dir, "render.yaml"),
+        files["render.yaml"].replace("plan: free", "plan: starter"),
+      );
+      const dePago = await cli();
+      return (
+        sano.code === 0 && sano.out.includes("Se puede publicar la app") &&
+        sano.out.includes("generador de miniaturas bun") &&
+        dePago.code === 1 && dePago.out.includes("plan: starter") &&
+        dePago.out.includes("NO publicar la app")
+      ) || `sano=${sano.code} dePago=${dePago.code} out=${dePago.out.slice(0, 300)}`;
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
