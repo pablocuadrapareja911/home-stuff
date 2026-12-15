@@ -23,8 +23,12 @@
 //  3d. Chequeo mecánico de publicación del servidor
 //     (tests/server-publish-check.mjs) con fixtures: un archivo
 //     importado que falta (caso thumbnails.ts), una migración sin
-//     su .sql y copias distintas deben hacerlo fallar. Corre
-//     también en CI; el árbol real se comprueba en 4.
+//     su .sql, copias distintas, el workflow del servidor apagado
+//     conservando las subcadenas (echo/if: false, pull_request
+//     restringido) y Dockerfile/render.yaml con las claves
+//     cambiadas (plan de pago incluido) deben hacerlo fallar
+//     (decisión 5 de la 1.0.62). Corre también en CI; el árbol real
+//     se comprueba en 4.
 //  4. Alarma de contrato cliente↔servidor real (tests/contract-check.mjs):
 //     digest, regeneración en temporal comparada y conjuntos de
 //     acciones; con simulaciones de mutación en copias (límite cambiado
@@ -36,10 +40,13 @@
 //
 // 4 y 5 necesitan el cliente y el servidor al lado (workspace local).
 // En CI este repo va solo: se avisa en voz alta, también en el resumen
-// del job (GITHUB_STEP_SUMMARY), y se saltan; el chequeo de www/ (2 y
-// 3) corre siempre, también en CI. Con HS_REQUIRE_SOURCES=1 la
-// ausencia de fuentes es fallo (úsalo en local antes de publicar para
-// que nada se salte en silencio).
+// del job (GITHUB_STEP_SUMMARY), y se saltan solo 4 y 5; el chequeo
+// de www/ (2 y 3), las simulaciones de workflow y servidor (3b-3d) y
+// la red de piezas de publicación (3e) corren siempre, también en CI
+// (suite recortada que Pablo decidió dejar así, decisión 8 de la
+// 1.0.62). Con HS_REQUIRE_SOURCES=1 la ausencia de fuentes es fallo
+// (úsalo en local antes de publicar para que nada se salte en
+// silencio).
 
 import {
   appendFileSync,
@@ -280,13 +287,18 @@ sim("asset citado concatenando tres cadenas que existe pasa",
         version: "1.0.0",
         dependencies: { "@hatch/space-sdk": "file:./vendor/space-sdk" },
       }),
-      "Dockerfile": "FROM oven/bun:1\nCOPY package.json bun.lock ./\nCOPY vendor ./vendor\nCOPY src ./src\nCOPY drizzle ./drizzle\nCOPY tsconfig.json ./\n",
+      "Dockerfile":
+        "FROM oven/bun:1\nCOPY package.json bun.lock ./\nCOPY vendor ./vendor\n" +
+        "RUN bun install --production --frozen-lockfile\nCOPY src ./src\n" +
+        "COPY drizzle ./drizzle\nCOPY tsconfig.json ./\n" +
+        "COPY Dockerfile render.yaml ./\nCMD [\"bun\", \"run\", \"src/server.ts\"]\n",
       "bun.lock": "lockfile de mentira\n",
       "tsconfig.json": "{}\n",
       ".dockerignore": "node_modules\ndata\n.env\n.git\n",
       "render.yaml":
-        "services:\n  - type: web\n    runtime: docker\n" +
-        "    dockerfilePath: ./Dockerfile\n    healthCheckPath: /health\n",
+        "services:\n  - type: web\n    name: home-stuff-server\n    runtime: docker\n" +
+        "    dockerfilePath: ./Dockerfile\n    plan: free\n    healthCheckPath: /health\n" +
+        "    envVars:\n      - key: DATABASE_URL\n        sync: false\n",
       "scripts/check-server-publish.mjs": "// chequeo de mentira\n",
       ".github/workflows/check-server.yml": [
         "name: Comprobar servidor",
@@ -303,6 +315,8 @@ sim("asset citado concatenando tres cadenas que existe pasa",
         "      contents: read",
         "    steps:",
         "      - uses: actions/checkout@v4.4.0",
+        "        with:",
+        "          persist-credentials: false",
         "      - run: bun scripts/check-server-publish.mjs",
         "      - run: bun install --frozen-lockfile",
         "      - run: bun x tsc --noEmit",
@@ -383,7 +397,7 @@ sim("asset citado concatenando tres cadenas que existe pasa",
     (dir) =>
       writeFileSync(
         join(dir, "render.yaml"),
-        "services:\n  - type: web\n    runtime: docker\n    dockerfilePath: ./Dockerfile\n",
+        "services:\n  - type: web\n    name: home-stuff-server\n    runtime: docker\n    dockerfilePath: ./Dockerfile\n    plan: free\n",
       ),
     false,
     "healthCheckPath",
@@ -421,8 +435,11 @@ sim("asset citado concatenando tres cadenas que existe pasa",
         join(dir, "Dockerfile"),
         "FROM oven/bun:1 AS base\nFROM oven/bun:1\n" +
           "COPY package.json bun.lock ./\nCOPY vendor ./vendor\n" +
+          "RUN bun install --production --frozen-lockfile\n" +
           "COPY src ./src\nCOPY drizzle ./drizzle\nCOPY tsconfig.json ./\n" +
-          "COPY --from=base /app/node_modules ./node_modules\n",
+          "COPY Dockerfile render.yaml ./\n" +
+          "COPY --from=base /app/node_modules ./node_modules\n" +
+          "CMD [\"bun\", \"run\", \"src/server.ts\"]\n",
       ),
     true,
   );
@@ -468,6 +485,122 @@ sim("asset citado concatenando tres cadenas que existe pasa",
     false,
     "versión exacta",
   );
+  // Medio 2 (1.0.61) / decisión 5 (1.0.62): apagar el workflow
+  // conservando las subcadenas ya no pasa. Sondas del code review:
+  // pasos echo con if: false y pull_request restringido.
+  serverSim(
+    "workflow con pasos echo e if: false falla (medio 2)",
+    mutateWorkflow((wf) =>
+      wf
+        .replace("run: docker build", "if: false\n        run: echo docker build")
+        .replace("run: bun x tsc --noEmit", "run: echo bun x tsc --noEmit"),
+    ),
+    false,
+    "if: false",
+  );
+  serverSim(
+    "workflow con el paso solo como texto en un echo falla (medio 2)",
+    mutateWorkflow((wf) =>
+      wf.replace("run: bun x tsc --noEmit", "run: echo bun x tsc --noEmit"),
+    ),
+    false,
+    "solo aparece como texto",
+  );
+  serverSim(
+    "workflow con pull_request restringido por branches/types falla (medio 2)",
+    mutateWorkflow((wf) =>
+      wf.replace(
+        "  pull_request:\n",
+        "  pull_request:\n    branches: [rama-que-no-existe]\n    types: [closed]\n",
+      ),
+    ),
+    false,
+    "pull_request restringido",
+  );
+  serverSim(
+    "workflow con push también por tags falla (medio 2)",
+    mutateWorkflow((wf) =>
+      wf.replace("    branches: [main]\n", "    branches: [main]\n    tags: [v*]\n"),
+    ),
+    false,
+    "push solo a main",
+  );
+  serverSim(
+    "workflow con «|| true» tapando un rojo falla (medio 2)",
+    mutateWorkflow((wf) =>
+      wf.replace("run: bun x tsc --noEmit", "run: bun x tsc --noEmit || true"),
+    ),
+    false,
+    "|| true",
+  );
+  serverSim(
+    "workflow sin job «check» falla (es el chequeo obligatorio, decisión 3)",
+    mutateWorkflow((wf) => wf.replace("  check:\n", "  comprobar:\n")),
+    false,
+    "job «check»",
+  );
+  // Medio 3 (1.0.61) / decisión 5 (1.0.62): Dockerfile y
+  // render.yaml, claves que importan y huella.
+  const mutateFile = (rel, fn) => (dir) => {
+    const path = join(dir, rel);
+    writeFileSync(path, fn(readFileSync(path, "utf8")));
+  };
+  serverSim(
+    "Dockerfile con FROM oven/bun:1.0.0 falla (medio 3)",
+    mutateFile("Dockerfile", (t) => t.replace("FROM oven/bun:1\n", "FROM oven/bun:1.0.0\n")),
+    false,
+    "oven/bun:1",
+  );
+  serverSim(
+    "Dockerfile con install sin --frozen-lockfile falla (medio 3)",
+    mutateFile("Dockerfile", (t) => t.replace(" --frozen-lockfile", "")),
+    false,
+    "frozen-lockfile",
+  );
+  serverSim(
+    "Dockerfile con CMD a otro archivo falla (medio 3)",
+    mutateFile("Dockerfile", (t) => t.replace("src/server.ts", "src/otro.ts")),
+    false,
+    "CMD",
+  );
+  serverSim(
+    "Dockerfile sin COPY de render.yaml falla (decisión 5: huella sin imagen)",
+    mutateFile("Dockerfile", (t) => t.replace("COPY Dockerfile render.yaml ./\n", "COPY Dockerfile ./\n")),
+    false,
+    "COPY de render.yaml",
+  );
+  serverSim(
+    "Dockerfile con COPY del contexto entero falla (decisión 5)",
+    mutateFile("Dockerfile", (t) => t + "COPY . .\n"),
+    false,
+    "contexto entero",
+  );
+  serverSim(
+    "render.yaml con plan de pago falla (medio 3: todo gratis)",
+    mutateFile("render.yaml", (t) => t.replace("plan: free", "plan: starter")),
+    false,
+    "plan: free",
+  );
+  serverSim(
+    "render.yaml sin plan falla (medio 3)",
+    mutateFile("render.yaml", (t) => t.replace("    plan: free\n", "")),
+    false,
+    "plan: free",
+  );
+  serverSim(
+    "render.yaml con otro nombre de servicio falla (medio 3)",
+    mutateFile("render.yaml", (t) => t.replace("name: home-stuff-server", "name: otro-servicio")),
+    false,
+    "home-stuff-server",
+  );
+  serverSim(
+    "render.yaml con valor escrito en clave sync: false falla (medio 3)",
+    mutateFile("render.yaml", (t) =>
+      t.replace("        sync: false\n", "        sync: false\n        value: escrito-en-el-repo\n"),
+    ),
+    false,
+    "DATABASE_URL",
+  );
   // Copias distintas: la de despliegue sin un archivo de la otra.
   {
     const a = serverFixture(null);
@@ -477,6 +610,49 @@ sim("asset citado concatenando tres cadenas que existe pasa",
       ok(
         "simulación servidor: copias distintas fallan",
         r.errors.join(" ").includes("copias del servidor distintas"),
+        r.errors.join(" | ") || "sin errores",
+      );
+    } finally {
+      rmSync(a, { recursive: true, force: true });
+      rmSync(b, { recursive: true, force: true });
+    }
+  }
+  // Bajo 4 (1.0.61): las exclusiones de la comparación (y de la
+  // huella) solo valen en la raíz, como el .dockerignore. Lo de la
+  // raíz puede diferir entre copias; un src/data/ que falta en una
+  // copia es una diferencia de verdad (entraría en la imagen).
+  {
+    const a = serverFixture(null);
+    const b = serverFixture((dir) => {
+      mkdirSync(join(dir, "data"), { recursive: true });
+      writeFileSync(join(dir, "data", "local.txt"), "solo en esta copia\n");
+      mkdirSync(join(dir, "node_modules"), { recursive: true });
+      writeFileSync(join(dir, "node_modules", "x.js"), "x\n");
+      writeFileSync(join(dir, ".env"), "LOCAL=1\n");
+    });
+    try {
+      const r = checkServerPublish({ root: a, compareDir: b });
+      ok(
+        "simulación servidor: copias que solo difieren en data/, node_modules/ y .env de la raíz pasan (bajo 4)",
+        r.errors.length === 0,
+        r.errors.join(" | ") || "sin errores",
+      );
+    } finally {
+      rmSync(a, { recursive: true, force: true });
+      rmSync(b, { recursive: true, force: true });
+    }
+  }
+  {
+    const a = serverFixture((dir) => {
+      mkdirSync(join(dir, "src", "data"), { recursive: true });
+      writeFileSync(join(dir, "src", "data", "extra.ts"), "export const e = 1;\n");
+    });
+    const b = serverFixture(null);
+    try {
+      const r = checkServerPublish({ root: a, compareDir: b });
+      ok(
+        "simulación servidor: src/data/ en una sola copia falla (bajo 4: entraría en la imagen)",
+        r.errors.join(" ").includes("src/data/extra.ts"),
         r.errors.join(" | ") || "sin errores",
       );
     } finally {
@@ -518,7 +694,9 @@ const sources = contractSources();
 if (!sources.present) {
   const msg =
     "sin cliente/servidor al lado (CI): se saltan alarma de contrato y lógica del cliente; " +
-    "el chequeo de www/ sí ha corrido. En local deben correr (HS_REQUIRE_SOURCES=1 para exigirlo)";
+    "sí han corrido el chequeo de www/, las simulaciones de workflow y servidor y la red " +
+    "de piezas de publicación. En local deben correr también contrato y lógica " +
+    "(HS_REQUIRE_SOURCES=1 para exigirlo)";
   if (process.env.HS_REQUIRE_SOURCES === "1") ok(msg, false);
   else {
     aviso(msg);
@@ -529,7 +707,8 @@ if (!sources.present) {
         process.env.GITHUB_STEP_SUMMARY,
         "### Suite recortada en CI\n" +
           "Sin cliente/servidor al lado: la alarma de contrato y la lógica del cliente " +
-          "NO han corrido aquí; solo el chequeo de `www/` y sus simulaciones. " +
+          "NO han corrido aquí. Sí han corrido el chequeo de `www/`, las simulaciones " +
+          "de bundles, workflow y servidor y la red de piezas de publicación. " +
           "Antes de publicar, en local: `HS_REQUIRE_SOURCES=1 node tests/run.mjs`.\n",
       );
     }
@@ -582,15 +761,20 @@ if (!sources.present) {
     );
   }
 
-  // Huella del servidor (decisión 6, 1.0.61): la implementación TS
-  // que expone /health (src/code-fingerprint.ts, campo
-  // codeFingerprint) tiene que dar EXACTAMENTE la misma huella que
-  // la JS de la puerta sobre el árbol real, con el conjunto entero
-  // de la imagen. Si falta el módulo o calcula un conjunto
-  // reducido, esto sale rojo a propósito: publicar la app con una
-  // puerta que nunca cuadraría (o que no caza vendor/bun.lock) no
-  // vale. Módulo propuesto listo en
-  // verification-v1.0.61-builder/code-fingerprint.ts.
+  // Huella del servidor (decisión 6, 1.0.61; decisión 5, 1.0.62:
+  // también Dockerfile y render.yaml, copiados dentro de la imagen,
+  // y exclusiones solo en la raíz): la implementación TS que expone
+  // /health (src/code-fingerprint.ts, campo codeFingerprint) tiene
+  // que dar EXACTAMENTE la misma huella que la JS de la puerta sobre
+  // el árbol real, con el conjunto entero de la imagen. Si falta el
+  // módulo o calcula un conjunto reducido, esto sale rojo a
+  // propósito: publicar la app con una puerta que nunca cuadraría
+  // (o que no caza vendor/bun.lock/Dockerfile/render.yaml) no vale.
+  // Integración 1.0.62: el frente servidor añade las dos raíces y
+  // las exclusiones de raíz a code-fingerprint.ts y el
+  // «COPY Dockerfile render.yaml ./» al Dockerfile (ambas copias);
+  // hasta entonces este caso y la identidad del chequeo salen rojos
+  // a propósito, nombrando lo que falta.
   {
     const fpModulePath = join(deployDir, "src", "code-fingerprint.ts");
     const serverTsPath = join(deployDir, "src", "server.ts");
@@ -599,7 +783,7 @@ if (!sources.present) {
       ok(
         "huella del servidor: src/code-fingerprint.ts existe y /health expone codeFingerprint",
         false,
-        "falta src/code-fingerprint.ts en la copia de despliegue (decisión 6, parte servidor; módulo propuesto en verification-v1.0.61-builder/code-fingerprint.ts)",
+        "falta src/code-fingerprint.ts en la copia de despliegue (decisión 6, parte servidor)",
       );
     } else {
       try {

@@ -204,27 +204,57 @@ lista de archivos del PR se hizo a mano, faltó el nuevo
 2. **Comprobación automática en el repo del servidor antes de
    fusionar.** El workflow `.github/workflows/check-server.yml` de
    ese repo corre en cada PR: el mismo chequeo de árbol completo
-   (imports, journal, `COPY`, archivos de publicación que no se
-   pueden olvidar —`render.yaml`, el propio workflow— y la
-   estructura del workflow: sin filtro de rutas, sin
-   `continue-on-error`, permisos de solo lectura),
+   (imports, journal, `COPY` de cada raíz de la huella, archivos de
+   publicación que no se pueden olvidar —`render.yaml` con su
+   `plan: free` y sin valores en claves secretas, el propio
+   workflow— y la estructura real del workflow: disparadores
+   pelados sin `branches:`/`types:` que los restrinjan, sin filtro
+   de rutas, sin `if:` que apague pasos, sin `continue-on-error`
+   ni `|| true`, permisos de solo lectura y cada paso como `run:`
+   de verdad, no como texto en un `echo`: decisión 5 de la 1.0.62),
    `bun install --frozen-lockfile`, `bun x tsc --noEmit`, `bun build
    src/server.ts` (resuelve todos los imports: sin `thumbnails.ts`
    falla ahí, no en Render) y `docker build` con el `Dockerfile`
    que despliega Render. PR en rojo no se fusiona. No empujar
    directo a `main` sin PR: Render podría desplegar antes de que el
    chequeo termine.
-   **Activación (decisión 4 de la 1.0.61, al publicar el servidor
-   de esa versión):** ver el primer PR con el chequeo en verde
-   entero (es la primera vez que install/docker corren en GitHub)
-   y activar la protección de la rama `main` del repo del
-   servidor: PR obligatorio y chequeo `check` como obligatorio,
-   sin push directo. Hasta entonces la red es voluntaria.
-3. **Fusionar y esperar el despliegue de Render.** Mirar el log de
-   arranque: debe decir «miniaturas de fotos viejas: generador
-   disponible (Bun.Image)»; si dice «SIN generador», no publicar
-   la app hasta resolverlo o aceptarlo en voz alta (decisiones 4
-   y 5 de la 1.0.61).
+   **Activación del chequeo obligatorio (decisión 3 de la 1.0.62;
+   quedó pendiente en la 1.0.61 porque el código de GitHub
+   caducó), en este orden exacto al publicar el servidor:**
+   a. Abrir el PR del servidor y ver el chequeo `check` en verde
+      ENTERO antes de fusionar (install y `docker build` en
+      GitHub incluidos; si sale rojo por lockfile, imagen
+      `oven/bun:1` o un límite de Docker Hub, distinguirlo del
+      rojo bueno —un archivo que falta— antes de tocar nada).
+   b. Con ese verde ya visto, activar en GitHub la protección de
+      la rama `main` del repo del servidor (Settings → Branches):
+      exigir PR para fusionar, marcar el chequeo `check` como
+      obligatorio (required status check; aparece en la lista
+      después de que el PR lo haya corrido una vez) y prohibir el
+      push directo a `main`. Hace falta un código nuevo de GitHub
+      si lo pide; no dejarlo a medias.
+   c. Comprobar que la protección muerde: un PR de prueba en rojo
+      (o el mismo PR con un fallo metido a propósito en una rama
+      de prueba) NO se debe poder fusionar. Si se puede, la
+      protección no está activada de verdad: no seguir.
+   d. Fusionar el PR bueno y seguir con el paso 3. A partir de
+      aquí, un workflow que no corre tampoco deja fusionar (sin
+      correr no hay verde que exigir), que es lo que cierra el
+      apagado silencioso de la decisión 5.
+   Hasta completar a–c, la red sigue siendo voluntaria: publicar
+   solo por PR con el chequeo en verde entero, como hasta ahora.
+3. **Fusionar y esperar el despliegue de Render. Comprobar el
+   generador de miniaturas (decisión 4 de la 1.0.62), en este
+   orden:** a. log de arranque de Render: debe decir «miniaturas
+   de fotos viejas: generador disponible (Bun.Image)» (o el
+   equivalente con la alternativa gratuita); b. campo
+   `imageEncoder` de `/health`: `"bun"` o `"sharp"` (la puerta del
+   paso 4 avisa en voz alta si no, pero el log se mira igual la
+   primera vez). Si dice «SIN generador» o `imageEncoder` viene
+   nulo/ausente, no publicar la app hasta resolverlo con otra
+   forma gratuita o aceptarlo en voz alta sabiendo que las listas
+   seguirán con la foto grande y los formatos raros se
+   rechazarán.
 4. **Puerta `/health` con versión, acciones y huella exactas.**
    Antes de publicar la app:
    ```sh
@@ -234,16 +264,25 @@ lista de archivos del PR se hizo a mano, faltó el nuevo
    Lo esperado (versión de `package.json` del servidor, número de
    acciones de su `src/actions.ts` y huella `codeFingerprint` de
    todo lo que entra en la imagen: `src/`, `drizzle/`, `vendor/`,
-   `package.json`, `bun.lock`, `tsconfig.json`) sale de la copia
-   local, no se escribe a mano; reintenta mientras Render
+   `package.json`, `bun.lock`, `tsconfig.json`, `Dockerfile` y
+   `render.yaml` —estos dos se copian dentro de la imagen justo
+   para entrar en la huella, decisión 5 de la 1.0.62—) sale de la
+   copia local, no se escribe a mano; antes de comparar, la puerta
+   corre además el chequeo de árbol completo sobre esa copia
+   (workflow no apagable, `plan: free`, líneas clave del
+   `Dockerfile`), y reintenta mientras Render
    despierta/despliega. Si no sale en verde, **no se publica la
    app**: un `package.json` olvidado dejaría `/health` con la
    versión vieja, y olvidar la *modificación* de un archivo que ya
-   existía (p. ej. `src/thumbnails.ts`) dejaría la huella distinta
-   aunque la versión y las acciones cuadraran (decisión 6). Lo que
-   no entra en la imagen (`render.yaml`, `Dockerfile`, `.github/`,
-   `scripts/`) no va en la huella: lo cubren el chequeo de árbol,
-   el diff completo y el chequeo obligatorio del paso 2.
+   existía (p. ej. `src/thumbnails.ts`, el `Dockerfile` o
+   `render.yaml`) dejaría la huella distinta aunque la versión y
+   las acciones cuadraran (decisiones 6 y 5). Lo que sigue fuera
+   de la imagen (`.github/`, `scripts/`) no va en la huella: lo
+   cubren el chequeo de árbol, el diff completo y el chequeo
+   obligatorio del paso 2. La puerta también avisa en voz alta
+   (sin bloquear por sí solo) si `imageEncoder` no es `"bun"` ni
+   `"sharp"`, si el email no está configurado o si las fotos no
+   van a Supabase Storage.
 5. Solo entonces, publicar app+web (pasos siguientes).
 
 Para publicar la app, en este orden exacto:
@@ -275,7 +314,14 @@ Para publicar la app, en este orden exacto:
    `.github/workflows/build-apk.yml`, `tests/`, `build-client.mjs`,
    `scripts/`, `capacitor.config.ts`, `resources/` y `updater.ts`.
    La lista exacta sale del diff completo, no de memoria (igual que
-   en el servidor).
+   en el servidor). Ojo con `updater.ts` (bajo 9 del code review
+   1.0.61: faltaba en la lista del constructor de esa versión y no
+   constaba si entró al final): comprobar en el diff que entra si
+   cambió, y tras el push, que el `updater.ts` del repo coincide
+   con el local (sha256); si el repo tuviera el viejo, la red de
+   CI probaría el actualizador viejo en verde mientras `www/`
+   lleva el nuevo incrustado. Subirlo en el mismo push, no
+   republicar solo por eso.
    El workflow hace el resto: comprueba que la versión no está ya
    publicada, corre la suite, construye la APK, publica la web
    (GitHub Pages) desde el mismo `www/` y crea la Release con
