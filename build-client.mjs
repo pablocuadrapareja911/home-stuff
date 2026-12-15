@@ -62,6 +62,10 @@ const RENDER_ENDPOINT =
 //      trata la versión instalada como desconocida y decide solo con
 //      la baseline (comportamiento anterior, sin falso aviso).
 const BUILD_VERSION = process.env.BUILD_VERSION?.trim().replace(/^[vV]/, "");
+// Versión válida: N.N.N sin ceros a la izquierda (1.08.0 rompería la
+// aritmética de versionCode en el workflow, bajo 7 del code review
+// 1.0.58). Una BUILD_VERSION que no cumpla avisa y cae a package.json.
+const VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const PACKAGE_VERSION = await readFile(
   join(APK_DIR, "package.json"),
   "utf8",
@@ -73,9 +77,9 @@ const PACKAGE_VERSION = await readFile(
   })
   .catch(() => "");
 const CURRENT_APP_VERSION =
-  BUILD_VERSION && /^\d+(\.\d+)*$/.test(BUILD_VERSION)
+  BUILD_VERSION && VERSION_RE.test(BUILD_VERSION)
     ? BUILD_VERSION
-    : /^\d+(\.\d+)*$/.test(PACKAGE_VERSION)
+    : VERSION_RE.test(PACKAGE_VERSION)
       ? PACKAGE_VERSION
       : "";
 // Avisos ruidosos (M5): antes una BUILD_VERSION inválida caía en
@@ -83,7 +87,7 @@ const CURRENT_APP_VERSION =
 // final. Publicar con la versión o el endpoint que no tocan debe
 // verse en el momento, no descubrirse en el workflow o en el móvil.
 const PRODUCCION_ENDPOINT = "https://home-stuff-server.onrender.com/actions";
-if (BUILD_VERSION && !/^\d+(\.\d+)*$/.test(BUILD_VERSION)) {
+if (BUILD_VERSION && !VERSION_RE.test(BUILD_VERSION)) {
   console.warn(`\n*** AVISO: BUILD_VERSION="${BUILD_VERSION}" no es una versión válida; se usa la de package.json (${PACKAGE_VERSION || "ninguna"}). ***\n`);
 } else if (BUILD_VERSION && PACKAGE_VERSION && BUILD_VERSION !== PACKAGE_VERSION) {
   console.warn(`\n*** AVISO: BUILD_VERSION=${BUILD_VERSION} NO coincide con package.json (${PACKAGE_VERSION}). Al publicar deben ser iguales o el actualizador avisará siempre. ***\n`);
