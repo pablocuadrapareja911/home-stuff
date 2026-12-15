@@ -4,8 +4,14 @@ dist/
 *.log
 .DS_Store
 *.apk
+# Papeles de trabajo de cada versión (briefs, estados, verificaciones
+# y revisiones): viven en local y se archivan fuera del repo; lo
+# publicado es www/, el workflow, tests/ y los scripts.
 verification-*/
 brief-*.md
 *-state.json
+code-review-*/
+security-review-*/
+feedback-*.md
 www.tmp*/
 www.old*/
