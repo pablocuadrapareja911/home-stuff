@@ -156,7 +156,8 @@ function firstDiffLine(a, b) {
 
 /**
  * Al comparar la regeneración se ignoran la fecha del encabezado, el
- * digest del encabezado y el valor de CONTRACT_VERSION: esos tres ya
+ * digest del encabezado, la versión del encabezado («para X.Y.Z») y
+ * el valor de CONTRACT_VERSION: esos ya
  * se comprueban aparte con su propio error, y así la primera línea
  * distinta que se enseña es la del esquema que cambió de verdad.
  */
@@ -164,6 +165,7 @@ function normalizeGenerated(text) {
   return text
     .replace(/generado \d{4}-\d{2}-\d{2}/g, "generado <fecha>")
     .replace(/sha256\[:12\]=[0-9a-f]{12}/g, "sha256[:12]=<digest>")
+    .replace(/para \d+\.\d+\.\d+/g, "para <versión>")
     .replace(/CONTRACT_VERSION = "[^"]*"/g, 'CONTRACT_VERSION = "<versión-digest>"');
 }
 

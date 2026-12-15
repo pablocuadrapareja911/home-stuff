@@ -29,7 +29,9 @@ solo entra el `www/` ya construido.
 - `tests/run.mjs` — suite fija (`npm test`): chequeo de bundles de
   `www/` por alcanzabilidad desde `index.html`, alarma de contrato
   cliente↔servidor real y lógica del cliente. El workflow la corre
-  antes de publicar la APK y antes de publicar la web.
+  en el job `check` (puerta de todo lo demás) y otra vez en `pages`
+  antes de publicar la web; también comprueba que las piezas de
+  GitHub van fijadas por versión exacta.
 - `build-client.mjs` — construye `www/` desde el cliente (en local).
 - `playwright-core` está en devDependencies para los arneses de QA
   desechables de cada versión; ni la suite ni el build lo usan.
@@ -41,7 +43,11 @@ Cada push a la rama `main` que toque lo publicado (`www/`,
 workflow **Publicar Home Stuff (APK + web)** en GitHub Actions; un push
 solo de documentación no reconstruye nada. Publicar solo se puede desde
 `main`: el lanzamiento manual del workflow desde otra rama falla en el
-primer paso. El workflow instala Node 22, Java 21 y el Android SDK,
+primer paso. Las acciones de GitHub van fijadas por versión exacta
+(p. ej. `actions/checkout@v4.4.0`, no `@v4`): un cambio suyo no entra
+sin tocar el workflow a propósito; al actualizar una, verificar que
+el tag exacto existe y no saltar de versión mayor sin revisar sus
+cambios. El workflow instala Node 22, Java 21 y el Android SDK,
 añade la plataforma Android con Capacitor y construye la APK
 (`assembleDebug`, firmada con el keystore estable desde la v1.0.33,
 para que las actualizaciones se instalen encima sin desinstalar; es
@@ -98,7 +104,10 @@ entra o sale), la alarma falla hasta regenerar.
 Para regenerar, en este orden exacto:
 
 1. Subir la versión en `package.json` y `package-lock.json` si toca
-   (la versión del contrato sale de ahí).
+   (la versión del contrato sale de ahí: `CONTRACT_VERSION` tiene que
+   quedar `<versión>-<digest del servidor>`; hasta regenerar, la
+   alarma fallará a propósito diciendo eso, y también fallará el
+   chequeo de `www/` si el bundle aún lleva la versión anterior).
 2. Desde el artefacto del cliente:
    ```sh
    python3 client/scripts/generate-contract.py
@@ -127,31 +136,43 @@ commit exacto construido (`target_commitish`), para que el número de
 versión siempre identifique esa APK y esa web.
 
 **Una versión ya publicada no se sustituye nunca**: si el tag
-`v<package.json>` ya existe con su APK en la Release, el workflow no
-publica nada (ni APK ni web). En un push termina en verde con un aviso
-bien visible; si se lanza a mano, falla en voz alta para que nadie
-crea que ha publicado cuando no ha salido nada. Para publicar hay que
-subir el número de versión.
+`v<package.json>` ya existe con su APK **subida entera** en la Release
+(asset `app-debug.apk` con estado `uploaded` y tamaño mayor que 0, en
+una Release que no sea borrador), el workflow no publica nada (ni APK
+ni web). En un push termina en verde con un aviso bien visible; si se
+lanza a mano, falla en voz alta para que nadie crea que ha publicado
+cuando no ha salido nada. Para publicar hay que subir el número de
+versión. Tras crear la Release, el workflow vuelve a comprobar que la
+APK subió entera antes de dar la publicación por buena. No crear
+borradores de Release con el tag de la versión que se está
+publicando: un borrador no cuenta como publicada y la guarda lo
+tratará como incompleta.
 
-**Si la web sale y la Release falla**, se reintenta en cuanto se vea
-el fallo, sin subir el número: *Re-run failed jobs* en la ejecución
-fallida, o lanzar el workflow de nuevo desde `main`. La guarda
-reconoce la publicación incompleta de ese mismo commit (tag sin APK),
+**Si la web sale y la Release falla** (o la APK queda a medias), se
+reintenta en cuanto se vea el fallo, sin subir el número, con
+*Re-run failed jobs* **en esa misma ejecución**. La guarda reconoce
+la publicación incompleta de ese mismo commit (tag sin APK entera),
 la completa y crea la Release sobre el mismo commit; la web ya
-publicada es de ese commit, así que app y web quedan alineadas. Lo
-mismo si falla Pages: reintentar tal cual, aún no hay tag. El resumen
-del job que falla lo dice con estas palabras.
+publicada es de ese commit, así que app y web quedan alineadas. **No
+lanzar el workflow de nuevo desde `main` si ya hubo cambios** (`main`
+avanzó desde la ejecución fallida): el lanzamiento nuevo sería de
+otro commit, la guarda no tocará lo incompleto y tocará subir el
+número o retirar a mano tag/Release. Relanzar solo vale si `main`
+sigue exactamente en el mismo commit. Lo mismo si falla Pages:
+reintentar en la misma ejecución, aún no hay tag. El resumen del job
+que falla lo dice con estas palabras.
 
 Para publicar, en este orden exacto:
 
-1. **Subir la versión en `package.json` y `package-lock.json`**
-   (p. ej. de `1.0.57` a `1.0.58`).
+1. **Subir la versión en `package.json` y `package-lock.json`** a la
+   versión nueva (en adelante, `<versión>`), sin ceros a la izquierda
+   (nada de `1.08.0`: rompería el cálculo de `versionCode`).
 2. **Regenerar los planos si el servidor cambió** (sección anterior)
    y dejar el cliente compilando contra ellos.
 3. **Reconstruir `www/` con esa versión** (desde el artefacto):
    ```sh
    cd ~/workspace/ts-spaces/home-stuff
-   BUILD_VERSION=1.0.58 bun ~/workspace/home-stuff-apk/build-client.mjs
+   BUILD_VERSION=<versión> bun ~/workspace/home-stuff-apk/build-client.mjs
    ```
    `BUILD_VERSION` tiene que ser igual a la versión de `package.json`
    (el script avisa en voz alta si no).
@@ -176,8 +197,11 @@ Para publicar, en este orden exacto:
 6. **Si el workflow avisa de que la versión ya está publicada**, no se
    ha publicado nada: sube el número de versión (paso 1) y repite.
 
-Dos pushes seguidos no crean dos publicaciones: el workflow tiene
-`concurrency: build-apk` y el segundo espera a que termine el primero.
+Dos pushes seguidos no crean dos publicaciones a la vez: el workflow
+tiene `concurrency: build-apk` y el segundo espera en cola. Ojo: solo
+queda un run pendiente por grupo, así que un tercer push cancela el
+segundo en cola y esa versión intermedia puede no publicarse nunca
+(la web saltaría de versión, sin romperse nada).
 
 La APK se puede descargar de dos formas:
 

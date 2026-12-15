@@ -58,7 +58,13 @@ const aviso = (msg) => { console.log(`AVISO ${msg}`); skipped++; };
 
 // --- 1. Versión y lockfile ---
 const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
-ok("versión válida en package.json", /^\d+\.\d+\.\d+$/.test(pkg.version), pkg.version);
+// Sin ceros a la izquierda: 1.08.0 rompería la aritmética de
+// versionCode en bash (octal) en el job build (bajo 7, 1.0.58).
+ok(
+  "versión válida en package.json (sin ceros a la izquierda)",
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(pkg.version),
+  pkg.version,
+);
 const lockPath = join(ROOT, "package-lock.json");
 ok("package-lock.json existe", existsSync(lockPath));
 if (existsSync(lockPath)) {
@@ -184,6 +190,51 @@ sim("asset citado con ruta absoluta que no existe falla",
 sim("asset citado concatenando dos cadenas que no existe falla",
   { ...BASE, "assets/index-aaa.js": `${BASE["assets/index-aaa.js"]} "./Fantasma-"+"999.js"` },
   false, "Fantasma-999.js");
+sim("asset citado concatenando tres cadenas que no existe falla (bajo 1, 1.0.58)",
+  { ...BASE, "assets/index-aaa.js": `${BASE["assets/index-aaa.js"]} "./Fantasma-"+"999"+".js"` },
+  false, "Fantasma-999.js");
+sim("asset citado concatenando tres cadenas que existe pasa",
+  { ...BASE, "assets/index-aaa.js": `${BASE["assets/index-aaa.js"]} "./Planner-"+"bbb"+".js"` },
+  true);
+
+// --- 3b. Workflow de publicación: guardas mecánicas (1.0.59) ---
+// Decisiones 12/13/16 de Pablo: piezas de GitHub por versión exacta,
+// Release al commit exacto, solo desde main, APK entera para dar la
+// versión por publicada y aviso de reintento en la misma ejecución.
+// Esto corre también en CI (el workflow está en este repo).
+{
+  const wfPath = join(ROOT, ".github", "workflows", "build-apk.yml");
+  ok("workflow de publicación existe", existsSync(wfPath));
+  if (existsSync(wfPath)) {
+    const wf = readFileSync(wfPath, "utf8");
+    const uses = [...wf.matchAll(/^\s*-?\s*uses:\s*(\S+)\s*$/gm)].map((m) => m[1]);
+    ok(
+      `piezas de GitHub fijadas por versión exacta (${uses.length} uses, decisión 16)`,
+      uses.length > 0 && uses.every((u) => /@v\d+\.\d+\.\d+$/.test(u)),
+      uses.filter((u) => !/@v\d+\.\d+\.\d+$/.test(u)).join(", "),
+    );
+    ok(
+      "Release al commit exacto y publicación solo desde main",
+      wf.includes("target_commitish: ${{ github.sha }}") &&
+        wf.includes('"$GH_REF" != "refs/heads/main"'),
+    );
+    ok(
+      "app y web juntas: pages necesita build y release necesita pages",
+      /pages:\s*\n\s*needs: \[check, build\]/.test(wf) &&
+        /release:\s*\n\s*needs: \[check, pages\]/.test(wf),
+    );
+    ok(
+      "«publicada» exige APK entera: state=uploaded y size>0 (decisión 13)",
+      (wf.match(/APK_STATE" = "uploaded"/g) ?? []).length >= 3 &&
+        (wf.match(/APK_SIZE" -gt 0/g) ?? []).length >= 3,
+    );
+    ok(
+      "aviso de reintento: Re-run failed jobs en la misma ejecución, no relanzar si main avanzó (decisión 12)",
+      wf.includes("Re-run failed jobs en ESTA misma ejecución") &&
+        wf.includes("si ya hubo cambios (main avanzó"),
+    );
+  }
+}
 
 // --- 4 y 5. Contrato y lógica (fuentes al lado; en CI se avisa y se salta) ---
 const sources = contractSources();
