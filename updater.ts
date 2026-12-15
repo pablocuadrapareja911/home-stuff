@@ -68,6 +68,30 @@ const REPO = "pablocuadrapareja911/home-stuff";
 const LATEST_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
 const DISMISSED_KEY = "home-stuff-update-dismissed";
 const BASELINE_KEY = "home-stuff-update-baseline";
+// Decisión 15 (1.0.59): la comprobación automática, una vez al día
+// como mucho. La manual («Buscar actualizaciones») siempre pregunta.
+const LAST_CHECK_KEY = "home-stuff-update-last-check";
+const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+function lastCheckAt(): number {
+  try {
+    const n = Number(localStorage.getItem(LAST_CHECK_KEY));
+    // B8 (1.0.60): una fecha futura (reloj adelantado al comprobar
+    // y luego corregido) cuenta como caducada, no bloquea un día+.
+    if (!Number.isFinite(n) || n <= 0 || n > Date.now()) return 0;
+    return n;
+  } catch {
+    return 0;
+  }
+}
+
+function markChecked(): void {
+  try {
+    localStorage.setItem(LAST_CHECK_KEY, String(Date.now()));
+  } catch {
+    // Sin almacenamiento: se volverá a preguntar al arrancar.
+  }
+}
 
 function getBaseline(): string {
   try {
@@ -113,10 +137,19 @@ function syncBaselineWithInstalled(): void {
 }
 
 /** Consulta la última Release de GitHub y devuelve su tag ("v1.0.24")
-    o "" si no hay conexión, GitHub no responde o el tag no es válido. */
-async function fetchLatest(): Promise<string> {
-  const release = await fetchLatestRelease();
-  return release ? release.tag : "";
+    o "" si no hay conexión, GitHub no responde o el tag no es válido.
+    `responded` distingue «GitHub respondió pero mal» (403 por límite
+    de peticiones, 404, tag raro) de «no hubo respuesta» (sin
+    conexión, timeout): lo primero cuenta como comprobación del día
+    y lo segundo no (bajo 6 del code review 1.0.60: un 403 sostenido
+    se realimentaba reintentando en cada arranque; la decisión 11
+    pedía reintentar solo si falló la conexión). */
+async function fetchLatest(): Promise<{ tag: string; responded: boolean }> {
+  const outcome = await fetchLatestReleaseOutcome();
+  return {
+    tag: outcome.release ? outcome.release.tag : "",
+    responded: outcome.responded,
+  };
 }
 
 /** Nombre exacto del archivo que debe traer la Release. */
@@ -141,20 +174,33 @@ interface LatestRelease {
     Devuelve null si no hay conexión, GitHub no responde o la respuesta
     no es válida. */
 async function fetchLatestRelease(): Promise<LatestRelease | null> {
+  return (await fetchLatestReleaseOutcome()).release;
+}
+
+async function fetchLatestReleaseOutcome(): Promise<{
+  release: LatestRelease | null;
+  responded: boolean;
+}> {
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 10_000);
+  let responded = false;
   try {
     const res = await fetch(LATEST_URL, {
       headers: { Accept: "application/vnd.github+json" },
       signal: controller.signal,
     });
-    if (!res.ok) return null; // GitHub no responde: sin aviso, app normal.
+    responded = true;
+    // GitHub respondió, aunque sea con error: cuenta como
+    // comprobación del día (bajo 6, 1.0.60), sin aviso.
+    if (!res.ok) return { release: null, responded: true };
     const data = (await res.json()) as {
       tag_name?: unknown;
       assets?: unknown;
     };
     const tag = typeof data.tag_name === "string" ? data.tag_name : "";
-    if (!/^v?\d+(\.\d+)*$/i.test(tag.trim())) return null;
+    if (!/^v?\d+(\.\d+)*$/i.test(tag.trim())) {
+      return { release: null, responded: true };
+    }
     let asset: ReleaseAsset | null = null;
     if (Array.isArray(data.assets)) {
       for (const a of data.assets) {
@@ -178,10 +224,13 @@ async function fetchLatestRelease(): Promise<LatestRelease | null> {
         }
       }
     }
-    return { tag: tag.trim(), asset };
+    return { release: { tag: tag.trim(), asset }, responded: true };
   } catch {
-    // Sin conexión o cualquier fallo: sin aviso, la app sigue normal.
-    return null;
+    // Sin conexión o timeout: no hubo respuesta; no cuenta el día y
+    // se reintenta al siguiente arranque (decisión 11, 1.0.60). Si
+    // la respuesta llegó pero el cuerpo no era JSON válido,
+    // `responded` ya es true y sí cuenta el día.
+    return { release: null, responded };
   } finally {
     window.clearTimeout(timeout);
   }
@@ -450,6 +499,9 @@ function showDownloadErrorToast(reason: string): void {
 function showUpdateBanner(tag: string, latestTag: string): void {
   if (document.querySelector("[data-apk-update-banner]")) return;
 
+  // Aviso de actualización con el degradado del banner de instalación
+  // de la versión antigua (índigo → azul → rosa), texto blanco y botón
+  // blanco con texto índigo, como su install-card.
   const banner = document.createElement("div");
   banner.setAttribute("data-apk-update-banner", tag);
   banner.setAttribute("role", "dialog");
@@ -460,9 +512,9 @@ function showUpdateBanner(tag: string, latestTag: string): void {
     "right: 12px",
     "bottom: calc(84px + env(safe-area-inset-bottom, 0px))",
     "z-index: 9999",
-    "background: #ffffff",
-    "color: #1e1b4b",
-    "border: 3px solid #4f46e5",
+    "background: linear-gradient(120deg,#6366f1,#0284c7 55%,#db2777)",
+    "color: #ffffff",
+    "border: none",
     "border-radius: 16px",
     "box-shadow: 0 8px 30px rgba(0,0,0,0.35)",
     "padding: 16px",
@@ -495,8 +547,8 @@ function showUpdateBanner(tag: string, latestTag: string): void {
     "margin-bottom: 8px",
     "font-size: 17px",
     "font-weight: 800",
-    "color: #ffffff",
-    "background: #4f46e5",
+    "color: #3730a3",
+    "background: #ffffff",
     "border: none",
     "border-radius: 12px",
     "cursor: pointer",
@@ -536,8 +588,8 @@ function showUpdateBanner(tag: string, latestTag: string): void {
     "padding: 12px",
     "font-size: 16px",
     "font-weight: 700",
-    "color: #4f46e5",
-    "background: #eef2ff",
+    "color: #ffffff",
+    "background: rgba(255,255,255,.22)",
     "border: none",
     "border-radius: 12px",
     "cursor: pointer",
@@ -557,11 +609,23 @@ function showUpdateBanner(tag: string, latestTag: string): void {
 }
 
 export async function checkForUpdate(): Promise<void> {
+  // Decisión 15: si ya se preguntó hace menos de un día, no se
+  // vuelve a preguntar en cada arranque.
+  if (Date.now() - lastCheckAt() < CHECK_INTERVAL_MS) return;
   // La baseline se pone al día con la versión instalada antes de
   // comparar: una app recién instalada no avisa de su propia versión.
   syncBaselineWithInstalled();
-  const tag = await fetchLatest();
-  if (!tag) return;
+  const { tag, responded } = await fetchLatest();
+  // Decisión 11 (1.0.60): si la pregunta falla por conexión NO
+  // cuenta como comprobación del día: se reintenta al siguiente
+  // arranque en vez de esperar un día. Si GitHub respondió pero
+  // mal (403/404/tag raro), sí cuenta (bajo 6, 1.0.60): reintentar
+  // en cada arranque realimenta un límite de peticiones.
+  if (!tag) {
+    if (responded) markChecked();
+    return;
+  }
+  markChecked();
   const reference = getEffectiveReference();
   if (!reference) {
     // Ni baseline ni versión instalada conocida: primera vez que esta
@@ -597,8 +661,15 @@ export type ManualUpdateResult =
 
 export async function checkForUpdateManual(): Promise<ManualUpdateResult> {
   syncBaselineWithInstalled();
-  const tag = await fetchLatest();
-  if (!tag) return { status: "error" };
+  // Manual: siempre pregunta; cuenta como la del día si GitHub
+  // respondió, aunque sea mal (decisión 11 + bajo 6, 1.0.60: sin
+  // conexión no cuenta y la automática reintenta luego).
+  const { tag, responded } = await fetchLatest();
+  if (!tag) {
+    if (responded) markChecked();
+    return { status: "error" };
+  }
+  markChecked();
   const reference = getEffectiveReference();
   if (!reference) {
     // Primera comprobación en esta instalación y sin versión instalada
@@ -649,6 +720,8 @@ export function startApkUpdater(): void {
   verifyApkAsset,
   isTrustedDownloadUrl,
   apkAssetName: APK_ASSET_NAME,
+  lastCheckAt,
+  checkIntervalMs: CHECK_INTERVAL_MS,
 };
 
 startApkUpdater();

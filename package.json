@@ -4,7 +4,7 @@
     "@capacitor/browser": "^7.0.0",
     "@capacitor/camera": "^7.0.0"
   },
-  "description": "Home Stuff \u2014 gesti\u00f3n del hogar: inventario, lista de la compra, recetas y planificador de comidas.",
+  "description": "Home Stuff — gestión del hogar: inventario, lista de la compra, recetas y planificador de comidas.",
   "devDependencies": {
     "@capacitor/android": "^7.0.0",
     "@capacitor/assets": "^3.0.1",
@@ -22,5 +22,5 @@
     "sync": "npx cap sync android",
     "test": "node tests/run.mjs"
   },
-  "version": "1.0.60"
+  "version": "1.0.61"
 }

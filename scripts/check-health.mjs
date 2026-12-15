@@ -1,30 +1,62 @@
 #!/usr/bin/env node
 // Puerta /health antes de publicar la app (decisión 9 de Pablo,
-// 1.0.60: servidor primero, por escrito y mecánico).
+// 1.0.60: servidor primero, por escrito y mecánico; decisión 6 de
+// la 1.0.61: huella corta del código del servidor).
 //
 // Tras desplegar el servidor y ANTES de publicar app+web, esto exige
 // que https://home-stuff-server.onrender.com/health responda con la
-// versión y el número de acciones EXACTOS del servidor que se acaba
-// de publicar. Los valores esperados no se escriben a mano: salen de
-// la copia local del servidor (package.json y las acciones de
-// src/actions.ts), para que un package.json olvidado en la subida
-// (la versión vieja en /health) o una acción que falta se vean aquí
-// y no en el móvil de Pablo o Rocío.
+// versión, el número de acciones Y la huella del código EXACTOS del
+// servidor que se acaba de publicar. Los valores esperados no se
+// escriben a mano: salen de la copia local del servidor
+// (package.json, las acciones de src/actions.ts y la huella de todo
+// lo que entra en la imagen: src/, drizzle/, vendor/, package.json,
+// bun.lock, tsconfig.json).
+//
+// La huella caza el olvido que la versión y las acciones no cazan
+// (medio 2 del code review 1.0.60): olvidar subir la MODIFICACIÓN
+// de un archivo que ya existía (p. ej. src/thumbnails.ts) con
+// package.json sí actualizado. El árbol subido compila, /health
+// diría la versión y las acciones nuevas, pero la huella del
+// servidor desplegado no cuadraría con la de la copia local y esta
+// puerta no dejaría publicar la app. Lo que no entra en la imagen
+// (render.yaml, Dockerfile, .github/, scripts/) no puede ir en la
+// huella: lo cubren el chequeo de árbol completo, el diff completo
+// y check-server obligatorio en la protección de rama.
 //
 // Uso (desde home-stuff-apk, tras el despliegue del servidor):
 //   node scripts/check-health.mjs
 //   node scripts/check-health.mjs --server-dir ~/workspace/home-stuff-server-deploy
-//   node scripts/check-health.mjs --url https://…/health --version 1.0.47 --actions 60
+//   node scripts/check-health.mjs --url https://…/health \
+//     --version 1.0.48 --actions 60 --fingerprint 0123456789ab
+// (--version, --actions y --fingerprint van juntos o ninguno: antes
+// --version sin --actions dejaba lo esperado en NaN y fallaba con un
+// mensaje confuso, bajo 9 del code review 1.0.60.)
 //
-// Reintenta mientras Render despierta/despliega (por defecto 18
-// intentos cada 10 s ≈ 3 min; --attempts y --delay-ms para cambiar).
+// Reintenta mientras Render despierta/despliega (por defecto 30
+// intentos cada 10 s ≈ 5 min; --attempts y --delay-ms para cambiar).
 // Sale con código 1 si no cuadra: entonces NO se publica la app.
+// Si /health dice que el email no está configurado o que las fotos
+// no van a Supabase Storage, avisa en voz alta pero no bloquea
+// (bajo 9: perder esa configuración en el despliegue se vería al
+// usarlo; el aviso es para mirarlo antes de publicar, no para
+// frenar una publicación que por lo demás cuadra).
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+// La receta de la huella vive en el chequeo compartido de
+// publicación del servidor (byte a byte en los tres sitios): una
+// sola implementación JS, para que la puerta y el CI del servidor
+// no calculen huellas distintas. La copia TS del servidor
+// (la que expone /health como codeFingerprint) la compara la
+// suite de la app contra esta, sobre el árbol real y fixtures.
+import { computeServerFingerprint } from "../tests/server-publish-check.mjs";
+
+export { computeServerFingerprint };
 
 const DEFAULT_URL = "https://home-stuff-server.onrender.com/health";
+const VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const FINGERPRINT_RE = /^[0-9a-f]{12}$/;
 
 /** Lo esperado, derivado de la copia local del servidor. */
 export function expectedFromServerDir(serverDir) {
@@ -32,7 +64,8 @@ export function expectedFromServerDir(serverDir) {
   const actionsText = readFileSync(join(serverDir, "src", "actions.ts"), "utf8");
   const actions = [...actionsText.matchAll(/^ {2}[A-Za-z][A-Za-z0-9]*: defineAction\(\{/gm)]
     .length;
-  return { version: pkg.version, actions };
+  const { fingerprint } = computeServerFingerprint(serverDir);
+  return { version: pkg.version, actions, codeFingerprint: fingerprint };
 }
 
 /** Compara la respuesta de /health con lo esperado. Devuelve fallos. */
@@ -58,68 +91,193 @@ export function compareHealth(health, expected) {
         `${expected.actions} acciones`,
     );
   }
+  // Decisión 6 (1.0.61): huella exacta. Sin huella no pasa: un
+  // servidor anterior a la huella (o con la modificación de
+  // server.ts olvidada en la subida) no puede demostrar que es el
+  // código que se quería desplegar.
+  if (typeof health.codeFingerprint !== "string" || !health.codeFingerprint) {
+    errors.push(
+      "/health no trae huella del código (codeFingerprint): el servidor " +
+        "desplegado es anterior a la decisión 6 de la 1.0.61 o se " +
+        "olvidó subir la modificación de src/server.ts",
+    );
+  } else if (health.codeFingerprint !== expected.codeFingerprint) {
+    errors.push(
+      `/health codeFingerprint=${health.codeFingerprint} y la copia local del ` +
+        `servidor da ${expected.codeFingerprint}: el código desplegado NO es ` +
+        `exactamente el que se quería subir (¿modificación de un archivo ` +
+        `existente olvidada en la subida, o el despliegue aún no ha terminado?)`,
+    );
+  }
   return errors;
 }
 
-async function main() {
-  const args = process.argv.slice(2);
-  const argValue = (flag) => {
-    const i = args.indexOf(flag);
-    return i >= 0 ? args[i + 1] : null;
-  };
-  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-  const serverDir = resolve(
-    argValue("--server-dir") ?? join(root, "..", "home-stuff-server-deploy"),
-  );
-  let expected;
-  if (argValue("--version") || argValue("--actions")) {
-    expected = {
-      version: argValue("--version"),
-      actions: Number(argValue("--actions")),
-    };
-  } else {
-    if (!existsSync(join(serverDir, "package.json"))) {
-      console.error(
-        `No encuentro la copia del servidor en ${serverDir}; ` +
-          `pasa --server-dir o --version/--actions exactos.`,
-      );
-      process.exit(1);
-    }
-    expected = expectedFromServerDir(serverDir);
+/** Avisos que no bloquean: configuración que se perdería en silencio. */
+export function healthWarnings(health) {
+  const warnings = [];
+  if (!health || typeof health !== "object") return warnings;
+  if (health.email !== true) {
+    warnings.push(
+      "/health email no está configurado: la recuperación de contraseña " +
+        "no enviaría correos (revisar RESEND_API_KEY en Render)",
+    );
   }
-  const url = argValue("--url") ?? DEFAULT_URL;
-  const attempts = Number(argValue("--attempts") ?? 18);
-  const delayMs = Number(argValue("--delay-ms") ?? 10_000);
-  console.log(
-    `Puerta /health: espero versión ${expected.version} y ${expected.actions} ` +
-      `acciones en ${url} (hasta ${attempts} intentos)`,
+  if (health.storage !== "supabase") {
+    warnings.push(
+      `/health storage=${health.storage}, se esperaba "supabase": las fotos ` +
+        "no irían a Supabase Storage (revisar la configuración en Render)",
+    );
+  }
+  return warnings;
+}
+
+/**
+ * Argumentos de la CLI, validados. Devuelve { options } o { error }.
+ * --version/--actions/--fingerprint: los tres o ninguno, con formato.
+ */
+export function parseHealthArgs(args) {
+  const known = new Set([
+    "--server-dir",
+    "--url",
+    "--version",
+    "--actions",
+    "--fingerprint",
+    "--attempts",
+    "--delay-ms",
+  ]);
+  const values = {};
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (!known.has(flag)) return { error: `argumento no conocido: ${flag}` };
+    if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+      return { error: `${flag} necesita un valor` };
+    }
+    values[flag] = args[++i];
+  }
+  const manual = ["--version", "--actions", "--fingerprint"].filter(
+    (f) => values[f] !== undefined,
   );
+  let expected = null;
+  if (manual.length > 0) {
+    if (manual.length !== 3) {
+      return {
+        error:
+          "--version, --actions y --fingerprint van juntos o ninguno " +
+          `(faltan: ${["--version", "--actions", "--fingerprint"].filter((f) => values[f] === undefined).join(", ")}); ` +
+          "sin los tres, lo esperado saldría de la copia local",
+      };
+    }
+    if (!VERSION_RE.test(values["--version"])) {
+      return { error: `--version no es una versión válida: ${values["--version"]}` };
+    }
+    if (!/^[1-9]\d*$/.test(values["--actions"])) {
+      return { error: `--actions debe ser un entero positivo: ${values["--actions"]}` };
+    }
+    if (!FINGERPRINT_RE.test(values["--fingerprint"])) {
+      return {
+        error: `--fingerprint debe ser la huella corta de 12 hex: ${values["--fingerprint"]}`,
+      };
+    }
+    expected = {
+      version: values["--version"],
+      actions: Number(values["--actions"]),
+      codeFingerprint: values["--fingerprint"],
+    };
+  }
+  const attempts = values["--attempts"] === undefined ? 30 : Number(values["--attempts"]);
+  if (!Number.isInteger(attempts) || attempts < 1) {
+    return { error: `--attempts debe ser un entero positivo: ${values["--attempts"]}` };
+  }
+  const delayMs = values["--delay-ms"] === undefined ? 10_000 : Number(values["--delay-ms"]);
+  if (!Number.isInteger(delayMs) || delayMs < 0) {
+    return { error: `--delay-ms debe ser un entero >= 0: ${values["--delay-ms"]}` };
+  }
+  return {
+    options: {
+      serverDir: values["--server-dir"] ?? null,
+      url: values["--url"] ?? DEFAULT_URL,
+      expected,
+      attempts,
+      delayMs,
+    },
+  };
+}
+
+/**
+ * La puerta entera, con fetch inyectable para la red de pruebas
+ * (decisión 7): reintenta hasta que cuadre o se acaben los intentos.
+ */
+export async function runHealthGate({
+  url,
+  expected,
+  attempts = 30,
+  delayMs = 10_000,
+  fetchImpl = fetch,
+  log = console.log,
+}) {
   let lastErrors = ["sin respuesta todavía"];
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+      const res = await fetchImpl(url, { signal: AbortSignal.timeout(30_000) });
       const health = await res.json().catch(() => null);
       lastErrors = compareHealth(health, expected);
       if (res.ok && lastErrors.length === 0) {
-        console.log(
-          `OK /health: versión ${health.version}, ${health.actions} acciones, ` +
-            `db ${health.db}. Se puede publicar la app.`,
-        );
-        return;
+        return { ok: true, health, warnings: healthWarnings(health), errors: [] };
       }
       if (!res.ok) lastErrors.unshift(`/health responde HTTP ${res.status}`);
     } catch (e) {
       lastErrors = [`sin respuesta de /health (${e.message})`];
     }
-    console.log(`  intento ${attempt}/${attempts}: ${lastErrors.join("; ")}`);
-    if (attempt < attempts) await new Promise((r) => setTimeout(r, delayMs));
+    log(`  intento ${attempt}/${attempts}: ${lastErrors.join("; ")}`);
+    if (attempt < attempts && delayMs > 0) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
   }
-  console.error(
-    "\nFALLO puerta /health: el servidor desplegado no es el esperado. " +
-      "NO publicar la app hasta que esto salga en verde.",
+  return { ok: false, health: null, warnings: [], errors: lastErrors };
+}
+
+async function main() {
+  const parsed = parseHealthArgs(process.argv.slice(2));
+  if (parsed.error) {
+    console.error(`Uso: node scripts/check-health.mjs [--server-dir DIR] [--url URL] ` +
+      `[--version V --actions N --fingerprint H] [--attempts N] [--delay-ms MS]`);
+    console.error(`FALLO puerta /health: ${parsed.error}. NO publicar la app.`);
+    process.exit(1);
+  }
+  const { url, attempts, delayMs } = parsed.options;
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const serverDir = resolve(
+    parsed.options.serverDir ?? join(root, "..", "home-stuff-server-deploy"),
   );
-  for (const e of lastErrors) console.error(`  · ${e}`);
-  process.exit(1);
+  let expected = parsed.options.expected;
+  if (!expected) {
+    if (!existsSync(join(serverDir, "package.json"))) {
+      console.error(
+        `No encuentro la copia del servidor en ${serverDir}; ` +
+          `pasa --server-dir o --version/--actions/--fingerprint exactos.`,
+      );
+      process.exit(1);
+    }
+    expected = expectedFromServerDir(serverDir);
+  }
+  console.log(
+    `Puerta /health: espero versión ${expected.version}, ${expected.actions} ` +
+      `acciones y huella ${expected.codeFingerprint} en ${url} (hasta ${attempts} intentos)`,
+  );
+  const result = await runHealthGate({ url, expected, attempts, delayMs });
+  if (!result.ok) {
+    console.error(
+      "\nFALLO puerta /health: el servidor desplegado no es el esperado. " +
+        "NO publicar la app hasta que esto salga en verde.",
+    );
+    for (const e of result.errors) console.error(`  · ${e}`);
+    process.exit(1);
+  }
+  for (const w of result.warnings) console.warn(`AVISO (no bloquea): ${w}`);
+  console.log(
+    `OK /health: versión ${result.health.version}, ${result.health.actions} acciones, ` +
+      `huella ${result.health.codeFingerprint}, db ${result.health.db}. Se puede publicar la app.`,
+  );
 }
 
 const isMain =

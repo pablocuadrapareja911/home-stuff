@@ -40,7 +40,13 @@ solo entra el `www/` ya construido.
   puede saltárselo con `HS_ALLOW_VERSION_MISMATCH=1` /
   `HS_ALLOW_NONPROD_ENDPOINT=1`, y ese `www/` no se publica).
 - `scripts/check-health.mjs` — puerta `/health` tras desplegar el
-  servidor y antes de publicar la app (ver «Servidor primero»).
+  servidor y antes de publicar la app (ver «Servidor primero»):
+  exige versión, número de acciones y huella del código
+  (`codeFingerprint`, decisión 6 de la 1.0.61) exactos.
+- `tests/publish-pieces-tests.mjs` — red permanente de las piezas
+  de publicación (decisión 7 de la 1.0.61): huella, puerta
+  `/health`, `build-client.mjs` y actualizador ejecutados con
+  fixtures y fetch/DOM de mentira, también en CI.
 - `playwright-core` está en devDependencies para los arneses de QA
   desechables de cada versión; ni la suite ni el build lo usan.
 
@@ -197,26 +203,47 @@ lista de archivos del PR se hizo a mano, faltó el nuevo
    de memoria.
 2. **Comprobación automática en el repo del servidor antes de
    fusionar.** El workflow `.github/workflows/check-server.yml` de
-   ese repo corre en cada PR: el mismo chequeo de árbol completo,
+   ese repo corre en cada PR: el mismo chequeo de árbol completo
+   (imports, journal, `COPY`, archivos de publicación que no se
+   pueden olvidar —`render.yaml`, el propio workflow— y la
+   estructura del workflow: sin filtro de rutas, sin
+   `continue-on-error`, permisos de solo lectura),
    `bun install --frozen-lockfile`, `bun x tsc --noEmit`, `bun build
    src/server.ts` (resuelve todos los imports: sin `thumbnails.ts`
    falla ahí, no en Render) y `docker build` con el `Dockerfile`
    que despliega Render. PR en rojo no se fusiona. No empujar
    directo a `main` sin PR: Render podría desplegar antes de que el
    chequeo termine.
-3. **Fusionar y esperar el despliegue de Render.**
-4. **Puerta `/health` con versión y acciones exactas.** Antes de
-   publicar la app:
+   **Activación (decisión 4 de la 1.0.61, al publicar el servidor
+   de esa versión):** ver el primer PR con el chequeo en verde
+   entero (es la primera vez que install/docker corren en GitHub)
+   y activar la protección de la rama `main` del repo del
+   servidor: PR obligatorio y chequeo `check` como obligatorio,
+   sin push directo. Hasta entonces la red es voluntaria.
+3. **Fusionar y esperar el despliegue de Render.** Mirar el log de
+   arranque: debe decir «miniaturas de fotos viejas: generador
+   disponible (Bun.Image)»; si dice «SIN generador», no publicar
+   la app hasta resolverlo o aceptarlo en voz alta (decisiones 4
+   y 5 de la 1.0.61).
+4. **Puerta `/health` con versión, acciones y huella exactas.**
+   Antes de publicar la app:
    ```sh
    cd ~/workspace/home-stuff-apk
    node scripts/check-health.mjs
    ```
-   Lo esperado (versión de `package.json` del servidor y número de
-   acciones de su `src/actions.ts`) sale de la copia local, no se
-   escribe a mano; reintenta mientras Render despierta/despliega.
-   Si no sale en verde, **no se publica la app**: un `package.json`
-   olvidado en la subida dejaría `/health` con la versión vieja y
-   esto lo caza.
+   Lo esperado (versión de `package.json` del servidor, número de
+   acciones de su `src/actions.ts` y huella `codeFingerprint` de
+   todo lo que entra en la imagen: `src/`, `drizzle/`, `vendor/`,
+   `package.json`, `bun.lock`, `tsconfig.json`) sale de la copia
+   local, no se escribe a mano; reintenta mientras Render
+   despierta/despliega. Si no sale en verde, **no se publica la
+   app**: un `package.json` olvidado dejaría `/health` con la
+   versión vieja, y olvidar la *modificación* de un archivo que ya
+   existía (p. ej. `src/thumbnails.ts`) dejaría la huella distinta
+   aunque la versión y las acciones cuadraran (decisión 6). Lo que
+   no entra en la imagen (`render.yaml`, `Dockerfile`, `.github/`,
+   `scripts/`) no va en la huella: lo cubren el chequeo de árbol,
+   el diff completo y el chequeo obligatorio del paso 2.
 5. Solo entonces, publicar app+web (pasos siguientes).
 
 Para publicar la app, en este orden exacto:
