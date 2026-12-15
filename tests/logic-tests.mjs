@@ -339,6 +339,22 @@ export async function runLogicTests() {
     return needs[0].needed === 2 && needs[0].portionUnitWarnings?.includes("Pablo")
       ? true : JSON.stringify(needs[0]);
   });
+  // --- 1.0.60: decisión 1 (decimal/%), M3 (puente en porción) ---
+  t("nombres: «Leche 3,5%» ≠ «Leche 35» y «3,5» = «3.5» (decisión 1)", () =>
+    (lib.normalizeIngredientName("Leche 3,5%") !== lib.normalizeIngredientName("Leche 35") &&
+      lib.normalizeIngredientName("Leche 3,5%") === lib.normalizeIngredientName("Leche 3.5%")) || "decimal fusionado");
+  t("nombres: «Queso 0%» ≠ «Queso 0» (decisión 1)", () =>
+    lib.normalizeIngredientName("Queso 0%") !== lib.normalizeIngredientName("Queso 0") || "% fusionado");
+  t("nombres: salsa yogur sigue separada del yogur griego light", () =>
+    lib.normalizeIngredientName("Salsa yogur") !== lib.normalizeIngredientName("Yogur griego light") || "salsa fusionada");
+  t("porción puente envase: 2 unidades de pavo (90 g) = 180 g, sin aviso (M3)", () => {
+    const pavo = product({ id: 11, name: "Pavo", unit: "unidades", packageUnit: "g", packageQuantity: 90, currentQuantity: 3 });
+    const ing = ingredient({ id: 6, name: "Pavo", baseQuantity: 90, unit: "g", productId: 11 });
+    const s = state({ products: [pavo], portions: [{ recipeIngredientId: 6, memberId: 1, quantity: 2, alternativeIndex: 0, unit: "unidades" }] });
+    const needs = lib.recipeNeeds(s, recipe([ing]), [1]);
+    return needs[0].needed === 180 && !(needs[0].portionUnitWarnings?.length)
+      ? true : JSON.stringify(needs[0]);
+  });
   t("catálogo recortado no es catálogo lleno (B8)", () => {
     const s = state({ myProducts: [{ id: 1 }], truncated: { catalog: true } });
     return lib.catalogIsFull(s) === false && lib.catalogIsTruncated(s) === true || "catálogo mal";
