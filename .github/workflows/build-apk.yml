@@ -1,35 +1,72 @@
-name: Build APK
+name: Publicar Home Stuff (APK + web)
 
-# La versión de la Release sale del `package.json` commiteado en el
-# repo (paso "Read version"), NO del número de ejecución: el www/
-# commiteado se reconstruye con BUILD_VERSION igual a esa versión
-# (ver README.md), así el tag y la versión instalada que lleva la APK
-# coinciden siempre y el actualizador no avisa de una actualización
-# perpetua. Antes el tag era v1.0.<run_number> y la app decía 1.0.25,
-# así que la siguiente Release avisaba siempre de actualizar.
+# App y web al unísono, mecánico (decisión 21 de Pablo, 1.0.57): UN solo
+# workflow con jobs dependientes. Antes eran dos workflows sueltos
+# (build-apk.yml y deploy-pages.yml) disparados por el mismo push: si
+# uno fallaba, el otro publicaba igual.
+#
+# Orden: check -> build (APK) -> pages (web) -> release (APK).
+#  - Si el chequeo o la APK fallan, no sale ni web ni Release.
+#  - La web va ANTES que la Release a propósito: si Pages falla, aún no
+#    hay tag ni Release y se puede reintentar tal cual; la Release es el
+#    punto de cierre (con ella, el actualizador ya ve la versión nueva).
+#    Entre Pages y Release la web va unos minutos por delante; si la
+#    Release fallara, reintentar el workflow la crea (el tag aún no
+#    existe) sin tocar la web ya publicada.
+#  - Ambos jobs de publicación (APK y Pages) corren `node tests/run.mjs`
+#    antes de publicar: mismo chequeo de bundles compartido (decisión
+#    20), sin greps de bundles en este YAML.
+#
+# No sustituir una versión ya publicada (decisión 22): si el tag
+# v<package.json> ya existe, NO se publica nada (ni APK ni web) y el
+# workflow termina en verde con un aviso bien visible. Para publicar
+# hay que subir la versión en package.json y reconstruir www/ con ella
+# (README). Una versión nueva legítima (tag aún inexistente) pasa.
+#
+# La versión de la Release sale del `package.json` commiteado, NO del
+# número de ejecución: el www/ commiteado se reconstruye con
+# BUILD_VERSION igual a esa versión, así tag y versión instalada
+# coinciden y el actualizador no avisa de una actualización perpetua.
 
 on:
   push:
     branches: [main]
+    # Solo lo que puede cambiar lo publicado: un push de documentación
+    # (README y demás) no reconstruye ni republica nada.
+    paths:
+      - "www/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/build-apk.yml"
+      - "scripts/**"
+      - "tests/**"
+      - "capacitor.config.ts"
+      - "resources/**"
+      - "build-client.mjs"
+      - "updater.ts"
+      - "favicon-512.png"
+      - "apple-touch-icon.png"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Dos pushes seguidos no crean dos Releases: el segundo espera a que
-# termine el primero (sin cancelar el que está en curso, para no dejar
-# una Release a medias).
+# Dos pushes seguidos no crean dos publicaciones: el segundo espera a
+# que termine el primero (sin cancelar el que está en curso, para no
+# dejar una publicación a medias). Se conserva el grupo histórico.
 concurrency:
   group: build-apk
   cancel-in-progress: false
 
 jobs:
-  build:
+  check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      already_published: ${{ steps.guard.outputs.already_published }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -45,57 +82,30 @@ jobs:
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Version de la Release: v$VERSION"
+          echo "Version a publicar: v$VERSION"
 
-      - name: Check bundle version matches package.json
+      - name: Guard - no sustituir una versión ya publicada
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # El www/ commiteado debe llevar incrustada la misma versión
-          # que package.json: si no, la APK diría una versión y el tag
-          # otra, y el actualizador avisaría siempre. Falla el build
-          # antes de crear la Release para que no se publique nada roto.
-          if ! grep -r -F "\"${{ steps.version.outputs.version }}\"" www/assets/*.js www/index.html > /dev/null; then
-            echo "El bundle en www/ no lleva la versión ${{ steps.version.outputs.version }} incrustada." >&2
-            echo "Reconstruye www/ con: BUILD_VERSION=v${{ steps.version.outputs.version }} bun ./build-client.mjs" >&2
-            exit 1
-          fi
-
-      - name: Check www/ has no stale bundles
-        run: |
-          # El www/ commiteado debe llevar solo bundles del build actual:
-          # en la v1.0.32 se colaron 14 bundles viejos de 2 MB (las subidas
-          # por web a GitHub añaden archivos pero no borran los viejos con
-          # otro hash). Desde la v1.0.36 el cliente divide el código en
-          # varios chunks (lazy loading), así que ya no hay un solo
-          # index-*.js: el control es que cada index-*.js esté
-          # referenciado por index.html o por otro asset (los de builds
-          # viejos no los referencia nadie). El CSS de entrada sigue
-          # siendo uno solo.
-          CSS_COUNT=$(ls www/assets/index-*.css | wc -l)
-          echo "Bundles CSS en www/assets: $CSS_COUNT"
-          ls -la www/assets/
-          if [ "$CSS_COUNT" -ne 1 ]; then
-            echo "www/assets tiene más de un index-*.css. Borra los viejos del repo y deja solo el del build actual." >&2
-            exit 1
-          fi
-          STALE=0
-          for f in www/assets/*.js www/assets/*.css; do
-            b=$(basename "$f")
-            if ! grep -l -F "$b" www/assets/*.js www/index.html 2>/dev/null | grep -v -x "$f" | grep -q .; then
-              echo "Bundle sin referenciar (resto de un build anterior): $f" >&2
-              STALE=1
-            fi
-          done
-          if [ "$STALE" -ne 0 ]; then
-            echo "www/assets tiene bundles viejos sin referenciar. Borra los index-*.js sin referenciar del repo." >&2
-            exit 1
-          fi
-          echo "Todos los bundles están referenciados por el build actual."
-          if grep -r -E "localhost|127\.0\.0\.1" www/assets/*.js www/index.html > /dev/null; then
-            echo "El bundle lleva un endpoint local; no se publica." >&2
-            exit 1
-          fi
-          if ! grep -r -F "home-stuff-server.onrender.com" www/assets/*.js > /dev/null; then
-            echo "El bundle no lleva el endpoint de producción." >&2
+          # Decisión 22: si el tag vX.Y.Z ya existe, esa versión ya se
+          # publicó y no se toca (antes, cualquier push reescribía la
+          # Release y sustituía la APK con el mismo número). Se salta
+          # la publicación entera (APK y web) con aviso; para publicar
+          # de verdad hay que subir la versión en package.json.
+          VERSION="${{ steps.version.outputs.version }}"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2> /tmp/gh-guard-err; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::La v$VERSION ya está publicada (el tag v$VERSION existe): NO se publica nada, ni APK ni web. Sube la versión en package.json y reconstruye www/ para publicar una nueva."
+            echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
+            echo "La v$VERSION ya estaba publicada (tag v$VERSION). App y web quedan como estaban. Para publicar, sube la versión en package.json." >> "$GITHUB_STEP_SUMMARY"
+          elif grep -q "404" /tmp/gh-guard-err; then
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+            echo "El tag v$VERSION no existe: se publica la v$VERSION."
+          else
+            echo "No se ha podido comprobar si el tag v$VERSION existe; no se publica a ciegas." >&2
+            cat /tmp/gh-guard-err >&2
             exit 1
           fi
 
@@ -103,6 +113,30 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Suite fija (chequeo de bundles compartido)
+        run: node tests/run.mjs
+
+  build:
+    needs: check
+    if: needs.check.outputs.already_published != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Suite fija antes de construir la APK
+        run: node tests/run.mjs
 
       - name: Setup Java 21
         uses: actions/setup-java@v5
@@ -122,7 +156,7 @@ jobs:
           # la APK no decía su versión real. versionCode = M*10000+m*100+p
           # (1.0.33 -> 10033): crece con cada versión y Android lo usa para
           # decidir si una APK es una actualización.
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.check.outputs.version }}"
           MAJOR=$(echo "$VERSION" | cut -d. -f1)
           MINOR=$(echo "$VERSION" | cut -d. -f2)
           PATCH=$(echo "$VERSION" | cut -d. -f3)
@@ -198,23 +232,83 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
-  # La Release va en un job aparte, el único con permiso de escritura:
-  # el build (dependencias, firma) corre solo con lectura.
-  release:
-    needs: build
+  # La web solo sale si la APK ha construido (needs: build) y pasa la
+  # misma suite. Permisos de Pages acotados a este job.
+  pages:
+    needs: [check, build]
+    if: needs.check.outputs.already_published != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Suite fija antes de publicar la web
+        run: node tests/run.mjs
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload web files
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: www
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  # La Release va en un job aparte, el único con permiso de escritura de
+  # contenidos, y la última: es el punto de cierre de la publicación.
+  release:
+    needs: [check, pages]
+    if: needs.check.outputs.already_published != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - name: Guard - el tag sigue sin existir
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Segunda comprobación justo antes de crear la Release: si el
+          # tag apareció entre el check y aquí, no se sustituye nada.
+          VERSION="${{ needs.check.outputs.version }}"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2> /tmp/gh-guard-err; then
+            echo "El tag v$VERSION ya existe: no se sustituye una versión publicada." >&2
+            exit 1
+          elif ! grep -q "404" /tmp/gh-guard-err; then
+            echo "No se ha podido comprobar si el tag v$VERSION existe; no se publica a ciegas." >&2
+            cat /tmp/gh-guard-err >&2
+            exit 1
+          fi
+          echo "El tag v$VERSION sigue libre."
+
       - name: Download APK artifact
         uses: actions/download-artifact@v4
         with:
           name: home-stuff-debug-apk
+
       - name: Create Release with APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ needs.build.outputs.version }}
-          name: Home Stuff v${{ needs.build.outputs.version }}
+          tag_name: v${{ needs.check.outputs.version }}
+          name: Home Stuff v${{ needs.check.outputs.version }}
           body: APK debug de Home Stuff construida automáticamente con Capacitor.
           files: app-debug.apk
           generate_release_notes: true
