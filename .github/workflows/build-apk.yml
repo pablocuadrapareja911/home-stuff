@@ -7,21 +7,32 @@ name: Publicar Home Stuff (APK + web)
 #
 # Orden: check -> build (APK) -> pages (web) -> release (APK).
 #  - Si el chequeo o la APK fallan, no sale ni web ni Release.
-#  - La web va ANTES que la Release a propósito: si Pages falla, aún no
-#    hay tag ni Release y se puede reintentar tal cual; la Release es el
-#    punto de cierre (con ella, el actualizador ya ve la versión nueva).
-#    Entre Pages y Release la web va unos minutos por delante; si la
-#    Release fallara, reintentar el workflow la crea (el tag aún no
-#    existe) sin tocar la web ya publicada.
+#  - La web va ANTES que la Release a propósito (decisión 17 de Pablo,
+#    1.0.58): si Pages falla, aún no hay tag ni Release y se puede
+#    reintentar tal cual; la Release es el punto de cierre (con ella,
+#    el actualizador ya ve la versión nueva). Entre Pages y Release la
+#    web va unos minutos por delante; si la Release fallara, se
+#    reintenta en cuanto se vea (Re-run failed jobs, o lanzar de nuevo
+#    desde main) SIN subir el número: la guarda reconoce la publicación
+#    incompleta de este mismo commit (tag sin APK) y la completa, y el
+#    resumen del job fallido lo dice con esas palabras.
+#  - La Release apunta al commit exacto construido
+#    (target_commitish: github.sha, decisión 16): el tag identifica
+#    esa APK y esa web aunque main avance mientras el workflow corre.
+#  - Solo se publica desde main (decisión 18): el lanzamiento manual
+#    desde otra rama falla en el primer paso del check.
 #  - Ambos jobs de publicación (APK y Pages) corren `node tests/run.mjs`
 #    antes de publicar: mismo chequeo de bundles compartido (decisión
 #    20), sin greps de bundles en este YAML.
 #
 # No sustituir una versión ya publicada (decisión 22): si el tag
-# v<package.json> ya existe, NO se publica nada (ni APK ni web) y el
-# workflow termina en verde con un aviso bien visible. Para publicar
-# hay que subir la versión en package.json y reconstruir www/ con ella
-# (README). Una versión nueva legítima (tag aún inexistente) pasa.
+# v<package.json> ya existe CON su APK en la Release, NO se publica
+# nada (ni APK ni web). En push el workflow termina en verde con un
+# aviso bien visible; en lanzamiento manual falla en voz alta, para
+# que nadie crea que ha publicado cuando no ha salido nada. Para
+# publicar hay que subir la versión en package.json y reconstruir
+# www/ con ella (README). Una versión nueva legítima (tag aún
+# inexistente) pasa, y una incompleta del mismo commit se reintenta.
 #
 # La versión de la Release sale del `package.json` commiteado, NO del
 # número de ejecución: el www/ commiteado se reconstruye con
@@ -67,7 +78,24 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       already_published: ${{ steps.guard.outputs.already_published }}
+      resume_incomplete: ${{ steps.guard.outputs.resume_incomplete }}
     steps:
+      - name: Guard - publicar solo desde main
+        env:
+          GH_REF: ${{ github.ref }}
+        run: |
+          # Decisión 18 (1.0.58): publicar solo desde la rama
+          # principal. El push ya solo dispara en main; esto cierra el
+          # lanzamiento manual (workflow_dispatch) desde otra rama,
+          # que antes publicaba el www/ de esa rama con su tag.
+          if [ "$GH_REF" != "refs/heads/main" ]; then
+            echo "::error::Solo se publica desde main y esto se ha lanzado desde $GH_REF. No se publica nada."
+            echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
+            echo "Publicar solo desde main (decisión 18); lanzamiento desde $GH_REF rechazado." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "Rama main: se puede publicar."
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -89,25 +117,71 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Decisión 22: si el tag vX.Y.Z ya existe, esa versión ya se
-          # publicó y no se toca (antes, cualquier push reescribía la
-          # Release y sustituía la APK con el mismo número). Se salta
-          # la publicación entera (APK y web) con aviso; para publicar
-          # de verdad hay que subir la versión en package.json.
+          # Guarda de publicación (decisiones 16, 17 y 18 de Pablo, 1.0.58):
+          #  - Una versión ya publicada (tag + Release con app-debug.apk) no se
+          #    sustituye nunca: push termina en verde con aviso y no publica
+          #    nada; lanzamiento manual (workflow_dispatch) falla en voz alta,
+          #    porque quien lo lanza a mano quiere publicar y no debe creer que
+          #    ha publicado si no ha salido nada.
+          #  - Publicación incompleta (la web salió y la Release falló, decisión
+          #    17): si el tag existe pero la Release no tiene la APK, y el tag
+          #    apunta a ESTE commit, se reintenta tal cual, sin subir el número:
+          #    el job release retira ese tag/Release incompletos y crea la
+          #    Release buena sobre el mismo commit. Si el tag incompleto apunta
+          #    a otro commit, no se toca nada y se falla con instrucciones.
           VERSION="${{ steps.version.outputs.version }}"
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2> /tmp/gh-guard-err; then
-            echo "already_published=true" >> "$GITHUB_OUTPUT"
-            echo "::warning::La v$VERSION ya está publicada (el tag v$VERSION existe): NO se publica nada, ni APK ni web. Sube la versión en package.json y reconstruye www/ para publicar una nueva."
-            echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
-            echo "La v$VERSION ya estaba publicada (tag v$VERSION). App y web quedan como estaban. Para publicar, sube la versión en package.json." >> "$GITHUB_STEP_SUMMARY"
+          ALREADY_PUBLISHED=false
+          RESUME_INCOMPLETE=false
+          if TAG_INFO=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" --jq '.object.sha + " " + .object.type' 2>/tmp/gh-guard-err); then
+            TAG_SHA=$(echo "$TAG_INFO" | cut -d' ' -f1)
+            TAG_TYPE=$(echo "$TAG_INFO" | cut -d' ' -f2)
+            if [ "$TAG_TYPE" = "tag" ]; then
+              TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_SHA" --jq '.object.sha')
+            fi
+            if RELEASE_INFO=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '(.id | tostring) + " " + ([.assets[].name] | join(","))' 2>/tmp/gh-release-err); then
+              ASSETS=$(echo "$RELEASE_INFO" | cut -d' ' -f2-)
+            elif grep -q "404" /tmp/gh-release-err; then
+              ASSETS=""
+            else
+              echo "No se ha podido comprobar la Release v$VERSION; no se publica a ciegas." >&2
+              cat /tmp/gh-release-err >&2
+              exit 1
+            fi
+            case ",$ASSETS," in
+              *",app-debug.apk,"*)
+                # Ya publicada de verdad.
+                ALREADY_PUBLISHED=true
+                if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+                  echo "::error::La v$VERSION ya está publicada (tag y Release con APK): no se sustituye. Sube la versión en package.json y reconstruye www/ para publicar una nueva."
+                  echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
+                  echo "La v$VERSION ya estaba publicada y una versión publicada no se sustituye. Sube el número de versión para publicar." >> "$GITHUB_STEP_SUMMARY"
+                  exit 1
+                fi
+                echo "::warning::La v$VERSION ya está publicada (tag y Release con APK): NO se publica nada, ni APK ni web. Sube la versión en package.json y reconstruye www/ para publicar una nueva."
+                echo "### No se ha publicado nada" >> "$GITHUB_STEP_SUMMARY"
+                echo "La v$VERSION ya estaba publicada (tag v$VERSION con su APK). App y web quedan como estaban. Para publicar, sube la versión en package.json." >> "$GITHUB_STEP_SUMMARY"
+                ;;
+              *)
+                # Tag sin APK: publicación incompleta (decisión 17).
+                if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+                  echo "::error::El tag v$VERSION existe sin APK en su Release, pero apunta a otro commit ($TAG_SHA) distinto del que se está publicando ($GITHUB_SHA). No se toca nada: sube el número de versión, o retira a mano esa Release/tag incompletos si sabes que nunca se publicó la APK."
+                  exit 1
+                fi
+                RESUME_INCOMPLETE=true
+                echo "::warning::La v$VERSION quedó incompleta (tag sin APK, mismo commit): se reintenta la publicación tal cual, sin subir el número. La web ya publicada es de este mismo commit y la Release se creará sobre él."
+                echo "### Reintento de publicación incompleta" >> "$GITHUB_STEP_SUMMARY"
+                echo "La v$VERSION tenía tag pero no APK (la web salió y la Release falló). Se reintenta sin subir el número, sobre el mismo commit." >> "$GITHUB_STEP_SUMMARY"
+                ;;
+            esac
           elif grep -q "404" /tmp/gh-guard-err; then
-            echo "already_published=false" >> "$GITHUB_OUTPUT"
             echo "El tag v$VERSION no existe: se publica la v$VERSION."
           else
             echo "No se ha podido comprobar si el tag v$VERSION existe; no se publica a ciegas." >&2
             cat /tmp/gh-guard-err >&2
             exit 1
           fi
+          echo "already_published=$ALREADY_PUBLISHED" >> "$GITHUB_OUTPUT"
+          echo "resume_incomplete=$RESUME_INCOMPLETE" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -160,10 +234,19 @@ jobs:
           MAJOR=$(echo "$VERSION" | cut -d. -f1)
           MINOR=$(echo "$VERSION" | cut -d. -f2)
           PATCH=$(echo "$VERSION" | cut -d. -f3)
+          if [ "$MINOR" -ge 100 ] || [ "$PATCH" -ge 100 ]; then
+            echo "La fórmula de versionCode (M*10000+m*100+p) colisiona con menor o parche >= 100 ($VERSION): hay que cambiarla antes de publicar." >&2
+            exit 1
+          fi
           CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
           sed -i -E "s/versionCode [0-9]+/versionCode $CODE/" android/app/build.gradle
           sed -i -E "s/versionName \"[^\"]*\"/versionName \"$VERSION\"/" android/app/build.gradle
           grep -E "versionCode|versionName" android/app/build.gradle
+          # Verificar que el sed cambió de verdad (medio 5 de la
+          # 1.0.57): si el formato de Gradle cambiara, el grep de
+          # arriba enseñaría las líneas viejas y pasaría igual.
+          grep -q "versionCode $CODE" android/app/build.gradle || { echo "versionCode no ha quedado en $CODE en build.gradle" >&2; exit 1; }
+          grep -q "versionName \"$VERSION\"" android/app/build.gradle || { echo "versionName no ha quedado en $VERSION en build.gradle" >&2; exit 1; }
 
       - name: Harden Android manifest (S-5)
         run: |
@@ -272,6 +355,12 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@v4
 
+      - name: Si la web falla, cómo reintentar
+        if: failure()
+        run: |
+          echo "### La web no ha salido: reintentar sin subir el número" >> "$GITHUB_STEP_SUMMARY"
+          echo "Aún no hay tag ni Release de esta versión. Reintenta con Re-run failed jobs (o lanza el workflow de nuevo desde main): se publica la misma versión sobre el mismo commit. No subas el número por este fallo." >> "$GITHUB_STEP_SUMMARY"
+
   # La Release va en un job aparte, el único con permiso de escritura de
   # contenidos, y la última: es el punto de cierre de la publicación.
   release:
@@ -282,22 +371,56 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Guard - el tag sigue sin existir
+      - name: Guard - el tag sigue libre o incompleto de este commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Segunda comprobación justo antes de crear la Release: si el
-          # tag apareció entre el check y aquí, no se sustituye nada.
+          # Segunda comprobación justo antes de crear la Release (decisiones
+          # 16 y 17): si el tag apareció con su APK, no se sustituye nada. Si
+          # quedó incompleto (tag/Release sin APK) sobre ESTE commit —la web
+          # salió y la Release falló en un intento anterior—, se retira solo
+          # eso incompleto y la Release se crea de nuevo sobre el mismo commit
+          # (target_commitish), sin subir el número. Si apunta a otro commit,
+          # no se toca nada.
           VERSION="${{ needs.check.outputs.version }}"
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2> /tmp/gh-guard-err; then
-            echo "El tag v$VERSION ya existe: no se sustituye una versión publicada." >&2
-            exit 1
-          elif ! grep -q "404" /tmp/gh-guard-err; then
+          if TAG_INFO=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" --jq '.object.sha + " " + .object.type' 2>/tmp/gh-guard-err); then
+            TAG_SHA=$(echo "$TAG_INFO" | cut -d' ' -f1)
+            TAG_TYPE=$(echo "$TAG_INFO" | cut -d' ' -f2)
+            if [ "$TAG_TYPE" = "tag" ]; then
+              TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_SHA" --jq '.object.sha')
+            fi
+            RELEASE_ID=""
+            ASSETS=""
+            if RELEASE_INFO=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '(.id | tostring) + " " + ([.assets[].name] | join(","))' 2>/tmp/gh-release-err); then
+              RELEASE_ID=$(echo "$RELEASE_INFO" | cut -d' ' -f1)
+              ASSETS=$(echo "$RELEASE_INFO" | cut -d' ' -f2-)
+            elif ! grep -q "404" /tmp/gh-release-err; then
+              echo "No se ha podido comprobar la Release v$VERSION; no se publica a ciegas." >&2
+              cat /tmp/gh-release-err >&2
+              exit 1
+            fi
+            case ",$ASSETS," in
+              *",app-debug.apk,"*)
+                echo "El tag v$VERSION ya existe con su APK: no se sustituye una versión publicada." >&2
+                exit 1
+                ;;
+            esac
+            if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "El tag v$VERSION existe sin APK pero apunta a otro commit ($TAG_SHA); no se toca nada." >&2
+              exit 1
+            fi
+            echo "Publicación incompleta de este mismo commit: se retira el tag/Release sin APK y se crea la Release buena."
+            if [ -n "$RELEASE_ID" ]; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+            fi
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/v$VERSION"
+          elif grep -q "404" /tmp/gh-guard-err; then
+            echo "El tag v$VERSION sigue libre."
+          else
             echo "No se ha podido comprobar si el tag v$VERSION existe; no se publica a ciegas." >&2
             cat /tmp/gh-guard-err >&2
             exit 1
           fi
-          echo "El tag v$VERSION sigue libre."
 
       - name: Download APK artifact
         uses: actions/download-artifact@v4
@@ -307,8 +430,17 @@ jobs:
       - name: Create Release with APK
         uses: softprops/action-gh-release@v2
         with:
+          # Decisión 16: el tag apunta al commit exacto del que salieron
+          # la APK y la web, aunque main avance mientras esto corre.
+          target_commitish: ${{ github.sha }}
           tag_name: v${{ needs.check.outputs.version }}
           name: Home Stuff v${{ needs.check.outputs.version }}
           body: APK debug de Home Stuff construida automáticamente con Capacitor.
           files: app-debug.apk
           generate_release_notes: true
+
+      - name: Si la Release falla, cómo reintentar
+        if: failure()
+        run: |
+          echo "### La web ya salió y la APK no: reintentar sin subir el número" >> "$GITHUB_STEP_SUMMARY"
+          echo "Decisión 17: reintenta en cuanto lo veas con Re-run failed jobs (o lanza el workflow de nuevo desde main). La guarda reconoce la publicación incompleta de este mismo commit y la completa sin sustituir ninguna versión publicada. No subas el número por este fallo." >> "$GITHUB_STEP_SUMMARY"
