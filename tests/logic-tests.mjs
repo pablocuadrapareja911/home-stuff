@@ -1,0 +1,296 @@
+// Suite fija de lógica del cliente (decisión 23 de Pablo, 1.0.57).
+//
+// Importa la lógica REAL del cliente (client/src/lib.ts y
+// client/src/lib/recipeImport.ts) empaquetándola con esbuild (ya es
+// devDependency de este repo) y sustituyendo solo «./api» por un stub
+// vacío: lib.ts lo importa por los tipos y no lo usa en la lógica pura.
+// Sin DOM, sin red, sin producción. Si un módulo futuro del cliente no
+// se puede importar así en Node, esbuild fallará aquí con el motivo y
+// habrá que cubrir lo que sí se pueda (documentarlo en el informe).
+//
+// En CI este repo va sin el cliente al lado: run.mjs avisa y salta esta
+// parte allí; en local corre antes de publicar. Los casos son los que
+// cazan las regresiones que Pablo reporta: nombres sin duplicar, salsa
+// yogur propia, alternativas, cantidades sumadas por comensal, unidades
+// y puentes, importador y orden de Inventario.
+
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { contractSources } from "./contract-check.mjs";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+async function loadClientLogic(clientSrc) {
+  const esbuildPath = join(ROOT, "node_modules", "esbuild", "lib", "main.js");
+  if (!existsSync(esbuildPath)) {
+    throw new Error("falta esbuild en node_modules (npm ci) para importar la lógica del cliente");
+  }
+  const esbuild = await import(pathToFileURL(esbuildPath).href);
+  const tmp = mkdtempSync(join(tmpdir(), "hs-logic-"));
+  try {
+    const stub = join(tmp, "api-stub.mjs");
+    writeFileSync(stub, "export const api = {};\n");
+    await esbuild.build({
+      entryPoints: [join(clientSrc, "lib.ts"), join(clientSrc, "lib", "recipeImport.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      outdir: tmp,
+      logLevel: "silent",
+      plugins: [
+        {
+          name: "hs-api-stub",
+          setup(build) {
+            build.onResolve({ filter: /^\.\/api$/ }, () => ({ path: stub }));
+          },
+        },
+      ],
+    });
+    const lib = await import(pathToFileURL(join(tmp, "lib.js")).href);
+    const importer = await import(pathToFileURL(join(tmp, "lib", "recipeImport.js")).href);
+    return { lib, importer };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+const product = (over = {}) => ({
+  id: 1, name: "Producto", brand: null, unit: "g", packageUnit: "g",
+  packageQuantity: 1000, currentQuantity: 1000, lowThreshold: 20,
+  lowStockMode: "percent", lowStockAmount: null, typicalDurationDays: null,
+  createdAt: "2026-01-01T00:00:00Z", ...over,
+});
+const member = (id, name) => ({ id, name });
+const ingredient = (over = {}) => ({
+  id: 1, name: "Ingrediente", baseQuantity: 100, unit: "g",
+  productId: null, alternatives: [], selectedAlternative: 0, ...over,
+});
+const state = (over = {}) => ({
+  members: [member(1, "Pablo"), member(2, "Rocío")],
+  products: [], portions: [], shoppingItems: [], ...over,
+});
+const recipe = (ingredients) => ({ id: 1, name: "Receta", ingredients });
+
+export async function runLogicTests() {
+  const { clientSrc, present } = contractSources();
+  if (!present) return { skipped: true, results: [] };
+  const { lib, importer } = await loadClientLogic(clientSrc);
+  const results = [];
+  const t = (name, fn) => {
+    try {
+      const detail = fn();
+      results.push({ name, ok: detail === true, detail: detail === true ? "" : String(detail) });
+    } catch (e) {
+      results.push({ name, ok: false, detail: `excepción: ${e.message}` });
+    }
+  };
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b) || `${JSON.stringify(a)} !== ${JSON.stringify(b)}`;
+
+  // --- Nombres sin duplicar (regla general de Pablo) ---
+  t("nombres: «ke fi r» = «Kefir» (espacios internos)", () =>
+    eq(lib.normalizeIngredientName("ke fi r"), lib.normalizeIngredientName("Kefir")));
+  t("nombres: acentos y mayúsculas («JAMÓN» = «jamon»)", () =>
+    eq(lib.normalizeIngredientName("JAMÓN"), lib.normalizeIngredientName("jamon")));
+  t("nombres: paréntesis de cantidad no distingue («Ñoquis (200 gr de ñoquis)» = «Ñoquis»)", () =>
+    eq(lib.normalizeIngredientName("Ñoquis (200 gr de ñoquis)"), lib.normalizeIngredientName("Ñoquis")));
+  t("nombres: nota que distingue sí distingue («Yogur (griego, light)» ≠ «Yogur»)", () =>
+    lib.normalizeIngredientName("Yogur (griego, light)") !== lib.normalizeIngredientName("Yogur") || "se fusionaron");
+  t("nombres: salsa yogur es propia, no yogur griego light", () =>
+    (lib.normalizeIngredientName("salsa yogurt:") === "salsayogur" &&
+      lib.normalizeIngredientName("Salsa yogur") !== lib.normalizeIngredientName("Yogur griego light")) || "salsa yogur fusionada");
+  t("nombres: avena registrada se vincula sola (único producto)", () => {
+    const avena = product({ id: 7, name: "Avena de sabor" });
+    return eq(lib.uniqueProductByIngredientName(state({ products: [avena] }), "avena  de sabor")?.id, 7);
+  });
+  t("nombres: dos productos con el mismo nombre no se adivinan", () =>
+    eq(lib.uniqueProductByIngredientName(
+      state({ products: [product({ id: 1, name: "Leche" }), product({ id: 2, name: "Leche" })] }), "Leche"), null));
+  t("compra: «Ke fi r» y «Kefir» una sola entrada, cantidades sumadas", () => {
+    const s = state({ shoppingItems: [
+      { id: 1, productId: null, freeName: "Ke fi r", quantity: 500, unit: "g", note: null, origin: null, isNewProduct: false, createdAt: "2026-01-01" },
+      { id: 2, productId: null, freeName: "Kefir", quantity: 1, unit: "kg", note: null, origin: null, isNewProduct: false, createdAt: "2026-01-02" },
+    ]});
+    const groups = lib.groupShoppingItems(s);
+    return groups.length === 1 && groups[0].parts[0].quantity === 1500
+      ? true : JSON.stringify(groups.map((g) => [g.name, g.parts]));
+  });
+  t("compra: fila libre de avena registrada entra vinculada, no «pendiente»", () => {
+    const avena = product({ id: 7, name: "Avena de sabor" });
+    const s = state({ products: [avena], shoppingItems: [
+      { id: 1, productId: null, freeName: "Avena de sabor", quantity: 40, unit: "g", note: null, origin: null, isNewProduct: false, createdAt: "2026-01-01" },
+    ]});
+    const groups = lib.groupShoppingItems(s);
+    return eq(groups[0]?.product?.id, 7);
+  });
+  t("compra mixta: 250 ml + 2 unidades quedan como dos partes, ninguna se pierde", () =>
+    eq(lib.sumQuantityParts([{ quantity: 250, unit: "ml" }, { quantity: 2, unit: "unidades" }]),
+       [{ quantity: 250, unit: "ml" }, { quantity: 2, unit: "unidades" }]));
+  t("compra: 1 kg + 500 g = 1,5 kg en la primera unidad", () =>
+    eq(lib.sumQuantityParts([{ quantity: 1, unit: "kg" }, { quantity: 500, unit: "g" }]),
+       [{ quantity: 1.5, unit: "kg" }]));
+
+  // --- recipeNeeds: suma por comensal, 0, alternativas ---
+  t("recipeNeeds: suma cantidades personales, no multiplica (80 + 120 = 200)", () => {
+    const arroz = product({ id: 1, name: "Arroz", currentQuantity: 1000 });
+    const s = state({ products: [arroz], portions: [
+      { recipeIngredientId: 1, memberId: 1, quantity: 80 },
+      { recipeIngredientId: 1, memberId: 2, quantity: 120 },
+    ]});
+    const needs = lib.recipeNeeds(s, recipe([ingredient({ name: "Arroz", productId: 1 })]), [1, 2]);
+    return eq(needs[0].needed, 200);
+  });
+  t("recipeNeeds: sin comensales enseña la base para 1, nunca 0", () => {
+    const needs = lib.recipeNeeds(state(), recipe([ingredient({ name: "Arroz", baseQuantity: 90 })]), []);
+    return eq(needs[0].needed, 90);
+  });
+  t("recipeNeeds: todos ponen 0 = nadie come, no se pide comprar", () => {
+    const s = state({ portions: [
+      { recipeIngredientId: 1, memberId: 1, quantity: 0 },
+      { recipeIngredientId: 1, memberId: 2, quantity: 0 },
+    ]});
+    const needs = lib.recipeNeeds(s, recipe([ingredient({ name: "Arroz" })]), [1, 2]);
+    return needs[0].needed === 0 && needs[0].nobodyEats === true && needs[0].status === "ok"
+      ? true : JSON.stringify(needs[0]);
+  });
+  t("recipeNeeds: alternativa elegida manda (ñoquis, no la patata vinculada)", () => {
+    const patata = product({ id: 1, name: "Patata", currentQuantity: 5000 });
+    const noquis = product({ id: 2, name: "Ñoquis", currentQuantity: 100 });
+    const ing = ingredient({ name: "Patata", productId: 1, selectedAlternative: 1, alternatives: [
+      { name: "Patata", quantity: 200, unit: "g" },
+      { name: "Ñoquis", quantity: 150, unit: "g" },
+    ]});
+    const needs = lib.recipeNeeds(state({ products: [patata, noquis] }), recipe([ing]), [1]);
+    return needs[0].product?.id === 2 && needs[0].needed === 150
+      ? true : `producto=${needs[0].product?.name} needed=${needs[0].needed}`;
+  });
+  t("recipeNeeds: «Yogur o Salsa yogur» eligiendo salsa usa salsa yogur, no yogur (alto 1)", () => {
+    const yogur = product({ id: 1, name: "Yogur", currentQuantity: 5000 });
+    const salsa = product({ id: 2, name: "Salsa yogur", currentQuantity: 60 });
+    const ing = ingredient({ name: "Yogur", productId: 1, selectedAlternative: 1, alternatives: [
+      { name: "Yogur", quantity: 100, unit: "g" },
+      { name: "Salsa yogur", quantity: 50, unit: "g" },
+    ]});
+    const needs = lib.recipeNeeds(state({ products: [yogur, salsa] }), recipe([ing]), [1]);
+    return needs[0].product?.id === 2
+      ? true : `usó ${needs[0].product?.name ?? "ninguno"} en vez de Salsa yogur`;
+  });
+  t("recipeNeeds: «Patata o Patata dulce» eligiendo la dulce usa la dulce (alto 1)", () => {
+    const patata = product({ id: 1, name: "Patata", currentQuantity: 5000 });
+    const dulce = product({ id: 2, name: "Patata dulce", currentQuantity: 300 });
+    const ing = ingredient({ name: "Patata", productId: 1, selectedAlternative: 1, alternatives: [
+      { name: "Patata", quantity: 200, unit: "g" },
+      { name: "Patata dulce", quantity: 180, unit: "g" },
+    ]});
+    const needs = lib.recipeNeeds(state({ products: [patata, dulce] }), recipe([ing]), [1]);
+    return needs[0].product?.id === 2
+      ? true : `usó ${needs[0].product?.name ?? "ninguno"} en vez de Patata dulce`;
+  });
+  t("recipeNeeds: mismo producto dos veces compara la suma (100+100 contra 150)", () => {
+    const yogur = product({ id: 1, name: "Yogur", currentQuantity: 150 });
+    const ings = [
+      ingredient({ id: 1, name: "Yogur", productId: 1, baseQuantity: 100 }),
+      ingredient({ id: 2, name: "Yogur", productId: 1, baseQuantity: 100 }),
+    ];
+    const needs = lib.recipeNeeds(state({ products: [yogur] }), recipe(ings), [1]);
+    const missing = needs.reduce((s, n) => s + n.missingQty, 0);
+    return needs.every((n) => n.status === "partial") && Math.abs(missing - 50) < 1e-9
+      ? true : JSON.stringify(needs.map((n) => [n.status, n.missingQty]));
+  });
+  t("recipeNeeds: unidad incomparable se enseña, no desaparece", () => {
+    const huevos = product({ id: 1, name: "Huevos", unit: "unidades", packageUnit: "unidades", packageQuantity: 12, currentQuantity: 6 });
+    const needs = lib.recipeNeeds(state({ products: [huevos] }),
+      recipe([ingredient({ name: "Huevos", productId: 1, baseQuantity: 100, unit: "g" })]), [1]);
+    return eq(needs[0].status, "incomparable");
+  });
+  t("recipeNeeds: sin registrar queda visible como unregistered con su cantidad", () => {
+    const needs = lib.recipeNeeds(state(), recipe([ingredient({ name: "Salsa yogur", baseQuantity: 50 })]), [1]);
+    return needs[0].status === "unregistered" && needs[0].needed === 50
+      ? true : JSON.stringify(needs[0]);
+  });
+
+  // --- Unidades y puentes ---
+  t("unidades: 1 kg = 1000 g, 500 g = 0,5 kg", () =>
+    lib.convertQty(1, "kg", "g") === 1000 && lib.convertQty(500, "g", "kg") === 0.5 || "conversión peso mal");
+  t("unidades: 25 cl = 250 ml, 2 l = 2000 ml", () =>
+    lib.convertQty(25, "cl", "ml") === 250 && lib.convertQty(2, "l", "ml") === 2000 || "conversión volumen mal");
+  t("unidades: 2 dl = 200 ml (el importador produce dl)", () =>
+    eq(lib.convertQty(2, "dl", "ml"), 200));
+  t("unidades: g contra unidades no convierte (null, no inventa)", () =>
+    eq(lib.convertQty(100, "g", "unidades"), null));
+  t("puente pavo: 45 g = 0,5 unidades y 3 unidades = 270 g (envase 90 g)", () => {
+    const pavo = product({ name: "Pavo", unit: "unidades", packageUnit: "g", packageQuantity: 90, currentQuantity: 3 });
+    return lib.convertForProduct(45, "g", "unidades", pavo) === 0.5 &&
+      lib.convertForProduct(3, "unidades", "g", pavo) === 270 || "puente mal";
+  });
+  t("porcentaje real con más de un envase: 1500 g de envase 1000 = 150 %", () =>
+    eq(lib.stockPct(product({ currentQuantity: 1500, packageQuantity: 1000 })), 150));
+  t("porcentaje con puente: 3 unidades de 90 g con envase 90 g = 300 %", () =>
+    eq(lib.stockPct(product({ unit: "unidades", packageUnit: "g", packageQuantity: 90, currentQuantity: 3 })), 300));
+
+  // --- Importador ---
+  const diet = (lines) => importer.extractRecipes(`COMIDA 1\nOPCIÓN 1\n${lines}\n`)[0]?.ingredients ?? [];
+  t("importador: «200g de arroz» pegado = 200 g de Arroz", () => {
+    const [i] = diet("- 200g de arroz");
+    return i?.quantity === 200 && i?.unit === "g" && i?.name === "Arroz" ? true : JSON.stringify(i);
+  });
+  t("importador: «2 dl de leche» se normaliza a 200 ml (M-07)", () => {
+    const [i] = diet("- 2 dl de leche");
+    return i?.quantity === 200 && i?.unit === "ml" ? true : JSON.stringify(i);
+  });
+  t("importador: nota entre paréntesis que distingue se conserva en el nombre", () => {
+    const [i] = diet("- 100 gr de yogur (griego, light)");
+    return eq(i?.name, "Yogur (griego, light)");
+  });
+  t("importador: salsa yogur entra como ingrediente propio", () => {
+    const ings = diet("- 100 gr de yogur griego light\n- 50 gr de salsa yogur");
+    return eq(ings.map((i) => i.name), ["Yogur griego light", "Salsa yogur"]);
+  });
+  t("importador: alternativas «patata o ñoquis» se separan con sus cantidades", () => {
+    const [i] = diet("- 200 gr de patata o 150 gr de ñoquis");
+    return eq(i?.alternatives?.map((a) => [a.name, a.quantity]), [["Patata", 200], ["Ñoquis", 150]]);
+  });
+  t("importador: «10 huevos» sin unidad se marca unitAssumed, no se inventa en silencio", () => {
+    const [i] = diet("- 10 huevos");
+    return i?.quantity === 10 && i?.unitAssumed === true ? true : JSON.stringify(i);
+  });
+
+  // --- Orden de Inventario con unidades ---
+  t("orden cantidad: 2 l (2000 ml) antes que 900 ml y que 1 kg (1000 g)", () => {
+    const list = [
+      product({ id: 1, name: "Leche", unit: "ml", packageUnit: "ml", currentQuantity: 900 }),
+      product({ id: 2, name: "Agua", unit: "l", packageUnit: "l", currentQuantity: 2 }),
+      product({ id: 3, name: "Arroz", unit: "kg", packageUnit: "kg", currentQuantity: 1 }),
+    ];
+    return eq(lib.sortProducts(list, "quantity").map((p) => p.name), ["Agua", "Arroz", "Leche"]);
+  });
+  t("orden cantidad: puente pavo 3×90 g = 270 g, recuento sin puente detrás", () => {
+    const list = [
+      product({ id: 1, name: "Huevos", unit: "unidades", packageUnit: "unidades", packageQuantity: 12, currentQuantity: 30 }),
+      product({ id: 2, name: "Pavo", unit: "unidades", packageUnit: "g", packageQuantity: 90, currentQuantity: 3 }),
+      product({ id: 3, name: "Queso", unit: "g", currentQuantity: 100 }),
+    ];
+    return eq(lib.sortProducts(list, "quantity").map((p) => p.name), ["Pavo", "Queso", "Huevos"]);
+  });
+  t("orden cerca de acabarse: agotado primero, luego menor % real", () => {
+    const list = [
+      product({ id: 1, name: "Mitad", currentQuantity: 500 }),
+      product({ id: 2, name: "Agotado", currentQuantity: 0 }),
+      product({ id: 3, name: "Poco", currentQuantity: 100 }),
+    ];
+    return eq(lib.sortProducts(list, "low").map((p) => p.name), ["Agotado", "Poco", "Mitad"]);
+  });
+  t("orden alfabético y recientes no tocan el array original", () => {
+    const list = [
+      product({ id: 1, name: "Zumo", createdAt: "2026-01-02T00:00:00Z" }),
+      product({ id: 2, name: "Arroz", createdAt: "2026-01-03T00:00:00Z" }),
+    ];
+    const alpha = lib.sortProducts(list, "alpha").map((p) => p.name);
+    const recent = lib.sortProducts(list, "recent").map((p) => p.name);
+    return eq(alpha, ["Arroz", "Zumo"]) === true && eq(recent, ["Arroz", "Zumo"]) === true &&
+      list[0].name === "Zumo" ? true : `${alpha} / ${recent}`;
+  });
+
+  return { skipped: false, results };
+}
