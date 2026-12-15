@@ -40,8 +40,9 @@
 // El endpoint que se exige en el principal es la URL completa de
 // acciones (https://<host>/actions), no solo el host: la URL de
 // /health lleva el mismo host y antes tapaba un endpoint equivocado.
-// Las citas absolutas («/assets/…») y las concatenadas de dos cadenas
-// («"./Fantasma-"+"999.js"») también cuentan como cita. Lo que sigue
+// Las citas absolutas («/assets/…») y las concatenadas de dos o más
+// cadenas («"./Fantasma-"+"999"+".js"», bajo 1 del code review
+// 1.0.58) también cuentan como cita. Lo que sigue
 // sin cazarse, por ser el método textual: un chunk viejo citado solo
 // en un comentario cuenta como alcanzable, y la versión en un
 // comentario taparía su ausencia real (aceptado y documentado).
@@ -79,10 +80,15 @@ function citedPaths(text) {
   // una ruta citada como clave de objeto (seguida de «:») no es cita.
   const re = /["'`](\.{1,2}\/[^"'`\s]+|\/assets\/[^"'`\s]+|assets\/[^"'`\s]+)["'`](?!\s*:)/g;
   for (const m of text.matchAll(re)) refs.add(m[1]);
-  // Cita concatenada de dos cadenas: "./Fantasma-"+"999.js".
-  const concat =
-    /["'`](\.{1,2}\/[^"'`\s]*|\/assets\/[^"'`\s]*|assets\/[^"'`\s]*)["'`]\s*\+\s*["'`]([^"'`\s]+)["'`]/g;
-  for (const m of text.matchAll(concat)) refs.add(m[1] + m[2]);
+  // Cita concatenada de dos o más cadenas:
+  // "./Fantasma-"+"999.js" y "./Fantasma-"+"999"+".js" (bajo 1 de la
+  // 1.0.58: la de tres partes se escapaba). Se une la cadena entera
+  // solo si la primera parte es una ruta local.
+  const concat = /(?:["'`][^"'`\s]*["'`]\s*\+\s*)+["'`][^"'`\s]*["'`]/g;
+  for (const m of text.matchAll(concat)) {
+    const parts = [...m[0].matchAll(/["'`]([^"'`\s]*)["'`]/g)].map((x) => x[1]);
+    if (/^(\.{1,2}\/|\/assets\/|assets\/)/.test(parts[0])) refs.add(parts.join(""));
+  }
   // url(...) de CSS, con o sin comillas.
   for (const m of text.matchAll(/url\(\s*["']?([^"')\s]+)["']?\s*\)/g)) {
     if (/^(\.{1,2}\/|\/assets\/|assets\/)/.test(m[1])) refs.add(m[1]);

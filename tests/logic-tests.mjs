@@ -292,5 +292,63 @@ export async function runLogicTests() {
       list[0].name === "Zumo" ? true : `${alpha} / ${recent}`;
   });
 
+  // --- 1.0.59: decisión 3 (puntuación), decisión 11, B3 ---
+  t("nombres: «Yogur-griego» = «Yogur griego» y «AOVE.» = «AOVE» (decisión 3)", () =>
+    lib.normalizeIngredientName("Yogur-griego") === lib.normalizeIngredientName("Yogur griego") &&
+    lib.normalizeIngredientName("AOVE.") === lib.normalizeIngredientName("AOVE") || "puntuación separa");
+  t("nombres: la nota entre paréntesis sigue separando tras quitar puntuación", () =>
+    lib.normalizeIngredientName("Yogur (griego, light)") === lib.normalizeIngredientName("Yogur (griego light)") &&
+    lib.normalizeIngredientName("Yogur (griego, light)") !== lib.normalizeIngredientName("Yogur griego light") &&
+    lib.normalizeIngredientName("Yogur (griego, light)") !== lib.normalizeIngredientName("Yogur") || "nota fusionada");
+  t("recipeNeeds: 0 en patata sigue 0 con override a ñoquis (solo cuenta Rocío)", () => {
+    const ing = ingredient({ name: "Patata", selectedAlternative: 0, alternatives: [
+      { name: "Patata", quantity: 210, unit: "g" }, { name: "Ñoquis", quantity: 125, unit: "g" }] });
+    const s = state({ portions: [
+      { recipeIngredientId: 1, memberId: 1, quantity: 0, alternativeIndex: 0 },
+      { recipeIngredientId: 1, memberId: 2, quantity: 125, alternativeIndex: 1 }] });
+    const needs = lib.recipeNeeds(s, recipe([ing]), [1, 2], { alternativeOverrides: new Map([[1, 1]]) });
+    return eq(needs[0].needed, 125);
+  });
+  t("recipeNeeds: sin cantidad repetido no desaparece (noquantity + ok)", () => {
+    const yogur = product({ id: 1, name: "Yogur", unit: "ml", packageUnit: "ml", currentQuantity: 500 });
+    const ings = [ingredient({ id: 1, name: "Yogur", productId: 1, baseQuantity: 0, unit: "ml" }),
+      ingredient({ id: 2, name: "Yogur", productId: 1, baseQuantity: 100, unit: "ml" })];
+    const needs = lib.recipeNeeds(state({ products: [yogur] }), recipe(ings), [1]);
+    return eq(needs.map((n) => n.status), ["noquantity", "ok"]);
+  });
+  t("recipeNeeds: comida sin comensales no cuenta a nadie (emptyMeansNobody)", () => {
+    const needs = lib.recipeNeeds(state(), recipe([ingredient({ name: "Arroz", baseQuantity: 90 })]), [], { emptyMeansNobody: true });
+    return needs[0].needed === 0 && needs[0].noParticipants === true ? true : JSON.stringify(needs[0]);
+  });
+  t("nombres parecidos: «leche» se parece a «Leche entera», no a sí misma", () =>
+    lib.namesLookAlike("leche", "Leche entera") && !lib.namesLookAlike("Leche", "Leche") || "parecido mal");
+  t("votos: quien ya salió no cuenta ni como proponente (B1)", () => {
+    const p = { proposedBy: 99, voterIds: [99], noVoterIds: [] };
+    return eq(lib.effectiveVoterIds(p, [1, 2]), []);
+  });
+  t("porción con unidad: 300 g en opción kg = 0,3 (nunca 300 kg)", () => {
+    const ing = ingredient({ name: "Patata", baseQuantity: 0.21, unit: "kg" });
+    const s = state({ portions: [{ recipeIngredientId: 1, memberId: 1, quantity: 300, alternativeIndex: 0, unit: "g" }] });
+    const needs = lib.recipeNeeds(s, recipe([ing]), [1]);
+    return eq(needs[0].needed, 0.3);
+  });
+  t("porción no convertible: usa la base y avisa (decisión 11)", () => {
+    const ing = ingredient({ name: "Patata", baseQuantity: 2, unit: "unidades" });
+    const s = state({ portions: [{ recipeIngredientId: 1, memberId: 1, quantity: 300, alternativeIndex: 0, unit: "g" }] });
+    const needs = lib.recipeNeeds(s, recipe([ing]), [1]);
+    return needs[0].needed === 2 && needs[0].portionUnitWarnings?.includes("Pablo")
+      ? true : JSON.stringify(needs[0]);
+  });
+  t("catálogo recortado no es catálogo lleno (B8)", () => {
+    const s = state({ myProducts: [{ id: 1 }], truncated: { catalog: true } });
+    return lib.catalogIsFull(s) === false && lib.catalogIsTruncated(s) === true || "catálogo mal";
+  });
+  t("importador clásico: «Tomate Cocer todo» no se pega al ingrediente (M7)", () => {
+    const found = importer.extractRecipes("Pasta de prueba\nIngredientes\n- 200 g de pasta\nTomate Cocer todo\n");
+    const names = found[0]?.ingredients.map((i) => i.name) ?? [];
+    return names.includes("Pasta") && !names.some((n) => /Cocer/.test(n))
+      ? true : JSON.stringify(found);
+  });
+
   return { skipped: false, results };
 }
