@@ -64,7 +64,10 @@ const RENDER_ENDPOINT =
 const BUILD_VERSION = process.env.BUILD_VERSION?.trim().replace(/^[vV]/, "");
 // Versión válida: N.N.N sin ceros a la izquierda (1.08.0 rompería la
 // aritmética de versionCode en el workflow, bajo 7 del code review
-// 1.0.58). Una BUILD_VERSION que no cumpla avisa y cae a package.json.
+// 1.0.58). Una BUILD_VERSION inválida o distinta de package.json
+// FALLA el build (bajo 8 del code review 1.0.59: antes solo avisaba
+// y lo cazaba después el chequeo de bundles, si acaso). Para una
+// prueba local deliberada: HS_ALLOW_VERSION_MISMATCH=1.
 const VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const PACKAGE_VERSION = await readFile(
   join(APK_DIR, "package.json"),
@@ -82,21 +85,30 @@ const CURRENT_APP_VERSION =
     : VERSION_RE.test(PACKAGE_VERSION)
       ? PACKAGE_VERSION
       : "";
-// Avisos ruidosos (M5): antes una BUILD_VERSION inválida caía en
-// silencio a la de package.json, y una distinta solo se imprimía al
-// final. Publicar con la versión o el endpoint que no tocan debe
-// verse en el momento, no descubrirse en el workflow o en el móvil.
+// Puertas del build (M5 + bajo 8 del code review 1.0.59): publicar
+// con la versión o el endpoint que no tocan debe fallar aquí, en el
+// momento, no descubrirse en el workflow o en el móvil. Solo una
+// prueba local deliberada puede saltárselas, con el permiso
+// explícito en el entorno (y queda el aviso bien visible).
 const PRODUCCION_ENDPOINT = "https://home-stuff-server.onrender.com/actions";
+const ALLOW_VERSION_MISMATCH = process.env.HS_ALLOW_VERSION_MISMATCH === "1";
+const ALLOW_NONPROD_ENDPOINT = process.env.HS_ALLOW_NONPROD_ENDPOINT === "1";
 if (BUILD_VERSION && !VERSION_RE.test(BUILD_VERSION)) {
-  console.warn(`\n*** AVISO: BUILD_VERSION="${BUILD_VERSION}" no es una versión válida; se usa la de package.json (${PACKAGE_VERSION || "ninguna"}). ***\n`);
+  const msg = `BUILD_VERSION="${BUILD_VERSION}" no es una versión válida (N.N.N sin ceros a la izquierda)`;
+  if (!ALLOW_VERSION_MISMATCH) throw new Error(`${msg}. Build detenido; corrige BUILD_VERSION o, solo para una prueba local, HS_ALLOW_VERSION_MISMATCH=1.`);
+  console.warn(`\n*** AVISO (permitido por HS_ALLOW_VERSION_MISMATCH=1): ${msg}; se usa la de package.json (${PACKAGE_VERSION || "ninguna"}). Este www/ no se debe publicar. ***\n`);
 } else if (BUILD_VERSION && PACKAGE_VERSION && BUILD_VERSION !== PACKAGE_VERSION) {
-  console.warn(`\n*** AVISO: BUILD_VERSION=${BUILD_VERSION} NO coincide con package.json (${PACKAGE_VERSION}). Al publicar deben ser iguales o el actualizador avisará siempre. ***\n`);
+  const msg = `BUILD_VERSION=${BUILD_VERSION} NO coincide con package.json (${PACKAGE_VERSION})`;
+  if (!ALLOW_VERSION_MISMATCH) throw new Error(`${msg}. Al publicar deben ser iguales o el actualizador avisará siempre. Build detenido; sube la versión en package.json antes de reconstruir www/, o, solo para una prueba local, HS_ALLOW_VERSION_MISMATCH=1.`);
+  console.warn(`\n*** AVISO (permitido por HS_ALLOW_VERSION_MISMATCH=1): ${msg}. Este www/ no se debe publicar. ***\n`);
 }
 if (!CURRENT_APP_VERSION) {
-  console.warn("\n*** AVISO: sin versión válida que incrustar; el actualizador tratará la instalada como desconocida. ***\n");
+  throw new Error("Sin versión válida que incrustar (ni BUILD_VERSION ni package.json): build detenido.");
 }
 if (RENDER_ENDPOINT !== PRODUCCION_ENDPOINT) {
-  console.warn(`\n*** AVISO: el endpoint NO es el de producción (${RENDER_ENDPOINT}). Este www/ no se debe publicar tal cual. ***\n`);
+  const msg = `el endpoint NO es el de producción (${RENDER_ENDPOINT})`;
+  if (!ALLOW_NONPROD_ENDPOINT) throw new Error(`${msg}. Build detenido; para probar contra un servidor local, HS_ALLOW_NONPROD_ENDPOINT=1.`);
+  console.warn(`\n*** AVISO (permitido por HS_ALLOW_NONPROD_ENDPOINT=1): ${msg}. Este www/ no se debe publicar tal cual. ***\n`);
 }
 
 const tailwindPlugin = (

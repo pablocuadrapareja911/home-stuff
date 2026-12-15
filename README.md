@@ -27,12 +27,20 @@ solo entra el `www/` ya construido.
 - `.github/workflows/build-apk.yml` — publicación automática única:
   APK y web al unísono (ver abajo). No hay otro workflow de publicación.
 - `tests/run.mjs` — suite fija (`npm test`): chequeo de bundles de
-  `www/` por alcanzabilidad desde `index.html`, alarma de contrato
-  cliente↔servidor real y lógica del cliente. El workflow la corre
-  en el job `check` (puerta de todo lo demás) y otra vez en `pages`
-  antes de publicar la web; también comprueba que las piezas de
-  GitHub van fijadas por versión exacta.
+  `www/` por alcanzabilidad desde `index.html`, simulaciones del
+  workflow con sus scripts exactos, chequeo mecánico de publicación
+  del servidor (copias idénticas, imports cerrados, journal),
+  alarma de contrato cliente↔servidor real y lógica del cliente.
+  El workflow la corre en el job `check` (puerta de todo lo demás)
+  y otra vez en `pages` antes de publicar la web; también comprueba
+  que las piezas de GitHub van fijadas por versión exacta.
 - `build-client.mjs` — construye `www/` desde el cliente (en local).
+  Falla si `BUILD_VERSION` no coincide con `package.json` o si el
+  endpoint no es el de producción (solo una prueba local deliberada
+  puede saltárselo con `HS_ALLOW_VERSION_MISMATCH=1` /
+  `HS_ALLOW_NONPROD_ENDPOINT=1`, y ese `www/` no se publica).
+- `scripts/check-health.mjs` — puerta `/health` tras desplegar el
+  servidor y antes de publicar la app (ver «Servidor primero»).
 - `playwright-core` está en devDependencies para los arneses de QA
   desechables de cada versión; ni la suite ni el build lo usan.
 
@@ -135,18 +143,22 @@ reintentar tal cual; la Release cierra la publicación y apunta al
 commit exacto construido (`target_commitish`), para que el número de
 versión siempre identifique esa APK y esa web.
 
-**Una versión ya publicada no se sustituye nunca**: si el tag
-`v<package.json>` ya existe con su APK **subida entera** en la Release
-(asset `app-debug.apk` con estado `uploaded` y tamaño mayor que 0, en
-una Release que no sea borrador), el workflow no publica nada (ni APK
-ni web). En un push termina en verde con un aviso bien visible; si se
-lanza a mano, falla en voz alta para que nadie crea que ha publicado
-cuando no ha salido nada. Para publicar hay que subir el número de
-versión. Tras crear la Release, el workflow vuelve a comprobar que la
-APK subió entera antes de dar la publicación por buena. No crear
-borradores de Release con el tag de la versión que se está
-publicando: un borrador no cuenta como publicada y la guarda lo
-tratará como incompleta.
+**Una versión ya publicada no se sustituye nunca**: si ya hay una
+Release no borrador de `v<package.json>` con su APK **subida entera**
+(asset `app-debug.apk` con estado `uploaded` y tamaño mayor que 0),
+el workflow no publica nada (ni APK ni web). En un push termina en
+verde con un aviso bien visible; si se lanza a mano, falla en voz
+alta para que nadie crea que ha publicado cuando no ha salido nada.
+Para publicar hay que subir el número de versión. Tras crear la
+Release, el workflow vuelve a comprobar que la APK subió entera con
+el **tamaño exacto** de la APK construida en esa ejecución antes de
+dar la publicación por buena (decisión 12, 1.0.60). Los borradores
+de Release se detectan listando las Releases (el endpoint por tag
+responde 404 para un borrador): un borrador con el tag de la versión
+y el tag apuntando al commit que se publica cuenta como incompleta
+reintentable y se retira al reintentar; un borrador sin tag o de
+otro commit bloquea la publicación en voz alta hasta borrarlo a
+mano, para que no quede huérfano ni se publique encima.
 
 **Si la web sale y la Release falla** (o la APK queda a medias), se
 reintenta en cuanto se vea el fallo, sin subir el número, con
@@ -162,7 +174,52 @@ sigue exactamente en el mismo commit. Lo mismo si falla Pages:
 reintentar en la misma ejecución, aún no hay tag. El resumen del job
 que falla lo dice con estas palabras.
 
-Para publicar, en este orden exacto:
+### Servidor primero, app después (obligatorio)
+
+Si la versión toca el servidor, el servidor se publica **antes** que
+la app, siempre, y de forma mecánica (decisiones 8 y 9 de Pablo,
+1.0.60; el fallo que lo motivó: al publicar el servidor 1.0.46 la
+lista de archivos del PR se hizo a mano, faltó el nuevo
+`src/thumbnails.ts` y el servidor no arrancó hasta un segundo PR):
+
+1. **Carpetas enteras desde el diff completo, nunca una lista a
+   mano.** Las dos copias locales del servidor
+   (`home-stuff-server-supabase` y `home-stuff-server-deploy`) deben
+   quedar idénticas; la suite lo exige (`HS_REQUIRE_SOURCES=1 node
+   tests/run.mjs`: copias idénticas, todo import relativo de `src/`
+   resuelve, cada migración del journal tiene su `.sql` y al revés,
+   fuentes `COPY` del `Dockerfile` presentes). El PR al repo del
+   servidor sale del diff completo de la copia de despliegue:
+   `src/`, `drizzle/`, `vendor/`, `scripts/`, `.github/` y los
+   archivos de la raíz (`package.json`, `bun.lock`, `Dockerfile`,
+   `render.yaml`, `tsconfig.json`, …), incluidas las bajas. La lista
+   exacta de archivos a subir se genera de ese diff, no se escribe
+   de memoria.
+2. **Comprobación automática en el repo del servidor antes de
+   fusionar.** El workflow `.github/workflows/check-server.yml` de
+   ese repo corre en cada PR: el mismo chequeo de árbol completo,
+   `bun install --frozen-lockfile`, `bun x tsc --noEmit`, `bun build
+   src/server.ts` (resuelve todos los imports: sin `thumbnails.ts`
+   falla ahí, no en Render) y `docker build` con el `Dockerfile`
+   que despliega Render. PR en rojo no se fusiona. No empujar
+   directo a `main` sin PR: Render podría desplegar antes de que el
+   chequeo termine.
+3. **Fusionar y esperar el despliegue de Render.**
+4. **Puerta `/health` con versión y acciones exactas.** Antes de
+   publicar la app:
+   ```sh
+   cd ~/workspace/home-stuff-apk
+   node scripts/check-health.mjs
+   ```
+   Lo esperado (versión de `package.json` del servidor y número de
+   acciones de su `src/actions.ts`) sale de la copia local, no se
+   escribe a mano; reintenta mientras Render despierta/despliega.
+   Si no sale en verde, **no se publica la app**: un `package.json`
+   olvidado en la subida dejaría `/health` con la versión vieja y
+   esto lo caza.
+5. Solo entonces, publicar app+web (pasos siguientes).
+
+Para publicar la app, en este orden exacto:
 
 1. **Subir la versión en `package.json` y `package-lock.json`** a la
    versión nueva (en adelante, `<versión>`), sin ceros a la izquierda
@@ -174,8 +231,8 @@ Para publicar, en este orden exacto:
    cd ~/workspace/ts-spaces/home-stuff
    BUILD_VERSION=<versión> bun ~/workspace/home-stuff-apk/build-client.mjs
    ```
-   `BUILD_VERSION` tiene que ser igual a la versión de `package.json`
-   (el script avisa en voz alta si no).
+   `BUILD_VERSION` tiene que ser igual a la versión de `package.json`:
+   si no, el build falla y no toca `www/`.
 4. **Correr la suite fija en local** (con el cliente y el servidor al
    lado, para que también corran la alarma de contrato y la lógica):
    ```sh
@@ -190,6 +247,8 @@ Para publicar, en este orden exacto:
    `package.json`, `package-lock.json` y, si cambiaron,
    `.github/workflows/build-apk.yml`, `tests/`, `build-client.mjs`,
    `scripts/`, `capacitor.config.ts`, `resources/` y `updater.ts`.
+   La lista exacta sale del diff completo, no de memoria (igual que
+   en el servidor).
    El workflow hace el resto: comprueba que la versión no está ya
    publicada, corre la suite, construye la APK, publica la web
    (GitHub Pages) desde el mismo `www/` y crea la Release con
