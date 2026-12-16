@@ -104,6 +104,16 @@ export async function runLogicTests() {
     const avena = product({ id: 7, name: "Avena de sabor" });
     return eq(lib.uniqueProductByIngredientName(state({ products: [avena] }), "avena  de sabor")?.id, 7);
   });
+  t("nombres 1.0.63: pescado con ejemplos vincula a «Pescado blanco» (caso Pablo)", () => {
+    const pescado = product({ id: 21, name: "Pescado blanco", currentQuantity: 950 });
+    return eq(lib.uniqueProductByIngredientName(state({ products: [pescado] }), "Pescado blanco (merluza,bacalao,Rosada,rape,tilapia…)")?.id, 21);
+  });
+  t("nombres 1.0.63: nota que distingue no vincula al base", () =>
+    eq(lib.uniqueProductByIngredientName(state({ products: [product({ id: 22, name: "Pescado blanco" })] }), "Pescado blanco (congelado)"), null));
+  t("nombres 1.0.63: «ke fi r» vincula a Kefir, no a yogur", () => {
+    const st = state({ products: [product({ id: 23, name: "Kefir" }), product({ id: 24, name: "Yogur griego light" })] });
+    return eq(lib.uniqueProductByIngredientName(st, "ke fi r")?.id, 23);
+  });
   t("nombres: dos productos con el mismo nombre no se adivinan", () =>
     eq(lib.uniqueProductByIngredientName(
       state({ products: [product({ id: 1, name: "Leche" }), product({ id: 2, name: "Leche" })] }), "Leche"), null));

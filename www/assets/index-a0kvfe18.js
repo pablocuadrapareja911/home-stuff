@@ -1,1 +1,0 @@
-import{r as e}from"./index-42c4g7b7.js";var r={name:"chevron-left",size:24,node:[["path",{d:"m15 18-6-6 6-6",key:"1wnfg3"}]]};r.node;var n=e(r),o={name:"chevron-right",size:24,node:[["path",{d:"m9 18 6-6-6-6",key:"mthhwq"}]]};o.node;var a=e(o);export{n as Xe,a as We};
