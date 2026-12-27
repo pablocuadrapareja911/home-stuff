@@ -6,9 +6,9 @@ planificador semanal de comidas y perfiles nutricionales individuales.
 
 Todo está conectado: comprar suma al inventario, el inventario determina qué
 recetas se pueden preparar, y las comidas planificadas se descuentan solas
-del inventario al pasar el día (en días anteriores del planificador se puede
-marcar «no se hizo» para que se sume de vuelta; preparar una comida a mano
-también descuenta). Cuando un producto baja al 20 % (configurable por
+del inventario al pasar el día (se puede marcar «no se hizo» también el
+mismo día para que no se descuente, y en días anteriores para que se sume
+de vuelta; preparar una comida a mano también descuenta). Cuando un producto baja al 20 % (configurable por
 producto) aparece en «A punto de acabarse». Las sugerencias de reposición son
 orientativas: nunca hay compras automáticas.
 

@@ -32,8 +32,10 @@ async function loadClientLogic(clientSrc) {
   try {
     const stub = join(tmp, "api-stub.mjs");
     writeFileSync(stub, "export const api = {};\n");
+    const sdkStub = join(tmp, "sdk-stub.mjs");
+    writeFileSync(sdkStub, "export const spaceQueryClient = { getQueryCache: () => ({ getAll: () => [] }), setQueryData: () => {} };\n");
     await esbuild.build({
-      entryPoints: [join(clientSrc, "lib.ts"), join(clientSrc, "lib", "recipeImport.ts")],
+      entryPoints: [join(clientSrc, "lib.ts"), join(clientSrc, "lib", "recipeImport.ts"), join(clientSrc, "lib", "deletedState.ts")],
       bundle: true,
       format: "esm",
       platform: "node",
@@ -44,13 +46,15 @@ async function loadClientLogic(clientSrc) {
           name: "hs-api-stub",
           setup(build) {
             build.onResolve({ filter: /^\.\/api$/ }, () => ({ path: stub }));
+            build.onResolve({ filter: /^@hatch\/space-sdk\/client$/ }, () => ({ path: sdkStub }));
           },
         },
       ],
     });
     const lib = await import(pathToFileURL(join(tmp, "lib.js")).href);
     const importer = await import(pathToFileURL(join(tmp, "lib", "recipeImport.js")).href);
-    return { lib, importer };
+    const deleted = await import(pathToFileURL(join(tmp, "lib", "deletedState.js")).href);
+    return { lib, importer, deleted };
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -76,7 +80,7 @@ const recipe = (ingredients) => ({ id: 1, name: "Receta", ingredients });
 export async function runLogicTests() {
   const { clientSrc, present } = contractSources();
   if (!present) return { skipped: true, results: [] };
-  const { lib, importer } = await loadClientLogic(clientSrc);
+  const { lib, importer, deleted } = await loadClientLogic(clientSrc);
   const results = [];
   const t = (name, fn) => {
     try {
@@ -374,6 +378,83 @@ export async function runLogicTests() {
     const names = found[0]?.ingredients.map((i) => i.name) ?? [];
     return names.includes("Pasta") && !names.some((n) => /Cocer/.test(n))
       ? true : JSON.stringify(found);
+  });
+
+  // --- 1.0.64: borrado confirmado sale de la pantalla al momento ---
+  // (Pablo: «eliminar receta no se elimina» cuando el refresco
+  // completo tardaba o fallaba; misma regla en todos los borrados.)
+  const fullState = () => state({
+    products: [product({ id: 1, name: "Leche" }), product({ id: 2, name: "Patata" })],
+    ratings: [{ id: 1, productId: 1, memberId: 1 }],
+    movements: [{ id: 1, productId: 1 }, { id: 2, productId: 2 }],
+    purchases: [{ id: 1, productId: 1, name: "Leche" }],
+    shoppingItems: [
+      { id: 1, productId: 1, freeName: null, quantity: 1, unit: "l" },
+      { id: 2, productId: 2, freeName: null, quantity: 500, unit: "g" },
+    ],
+    recipes: [
+      { id: 1, name: "Pollo con patata", ingredients: [ingredient({ id: 11, name: "Patata", productId: 2 }), ingredient({ id: 12, name: "Leche", productId: 1 })] },
+      { id: 2, name: "Pollo con patata", ingredients: [] },
+    ],
+    portions: [
+      { recipeId: 1, recipeIngredientId: 11, memberId: 1, quantity: 210 },
+      { recipeId: 1, recipeIngredientId: 12, memberId: 1, quantity: 100 },
+    ],
+    mealPlans: [
+      { id: 1, recipeId: 1, dishName: "Pollo con patata", repeatGroupId: "serie-1" },
+      { id: 2, recipeId: 2, dishName: "Pollo con patata", repeatGroupId: "serie-1" },
+      { id: 3, recipeId: null, dishName: "Libre", repeatGroupId: null },
+    ],
+    proposals: [{ id: 1, recipeId: 1, dishName: "Pollo con patata" }],
+    categories: [{ id: 1, name: "Despensa" }, { id: 2, name: "Nevera" }],
+    myProducts: [{ id: 1, name: "Leche" }, { id: 2, name: "Patata" }],
+  });
+  t("borrado 1.0.64: receta sale al momento, duplicada se queda, comidas sin receta", () => {
+    const s = deleted.stateWithoutDeleted(fullState(), { kind: "recipe", id: 1 });
+    return (s.recipes.length === 1 && s.recipes[0].id === 2 && s.portions.length === 0 &&
+      s.mealPlans[0].recipeId === null && s.mealPlans[0].dishName === "Pollo con patata" &&
+      s.proposals[0].recipeId === null) || JSON.stringify(s.recipes);
+  });
+  t("borrado 1.0.64: producto sale, compra queda por registrar, ingrediente sin vínculo", () => {
+    const s = deleted.stateWithoutDeleted(fullState(), { kind: "product", id: 1, name: "Leche" });
+    return (s.products.length === 1 && s.ratings.length === 0 && s.movements.length === 1 &&
+      s.purchases[0].productId === null &&
+      s.shoppingItems[0].productId === null && s.shoppingItems[0].freeName === "Leche" && s.shoppingItems[0].isNewProduct === true &&
+      s.recipes[0].ingredients[1].productId === null) || JSON.stringify(s.shoppingItems);
+  });
+  t("borrado 1.0.64: comida, serie, propuesta y fila de compra salen al momento", () => {
+    let s = deleted.stateWithoutDeleted(fullState(), { kind: "mealPlan", id: 1 });
+    if (s.mealPlans.length !== 2) return "comida no salió";
+    s = deleted.stateWithoutDeleted(fullState(), { kind: "mealSeries", repeatGroupId: "serie-1" });
+    if (s.mealPlans.length !== 1 || s.mealPlans[0].id !== 3) return "serie no salió";
+    s = deleted.stateWithoutDeleted(fullState(), { kind: "proposal", id: 1 });
+    if (s.proposals.length !== 0) return "propuesta no salió";
+    s = deleted.stateWithoutDeleted(fullState(), { kind: "shoppingItems", ids: [1, 2] });
+    if (s.shoppingItems.length !== 0) return "compra no salió";
+    return true;
+  });
+  t("borrado 1.0.64: ingrediente quitado al editar sale con su cantidad personal", () => {
+    const s = deleted.stateWithoutDeleted(fullState(), { kind: "recipeIngredients", recipeId: 1, keepIngredientIds: [11] });
+    return (s.recipes[0].ingredients.length === 1 && s.recipes[0].ingredients[0].id === 11 &&
+      s.portions.length === 1 && s.portions[0].recipeIngredientId === 11) || JSON.stringify(s.recipes[0].ingredients);
+  });
+  t("borrado 1.0.64: categoría y ficha guardada salen al momento", () => {
+    let s = deleted.stateWithoutDeleted(fullState(), { kind: "category", id: 1 });
+    if (s.categories.length !== 1 || s.categories[0].id !== 2) return "categoría no salió";
+    s = deleted.stateWithoutDeleted(fullState(), { kind: "catalogProduct", id: 1 });
+    return (s.myProducts.length === 1 && s.myProducts[0].id === 2) || "ficha no salió";
+  });
+
+  t("no se hizo 1.0.65: preparada marcada no se hizo ya no cuenta como descontada", () => {
+    const base = { preparedAt: null, autoDeductedAt: null, notMadeAt: null };
+    return (
+      lib.mealWasDeducted({ ...base, preparedAt: "2026-12-27T10:00:00Z" }) === true &&
+      lib.mealWasDeducted({ ...base, preparedAt: "2026-12-27T10:00:00Z", notMadeAt: "2026-12-27T11:00:00Z" }) === false &&
+      lib.mealWasDeducted({ ...base, autoDeductedAt: "2026-12-27T10:00:00Z" }) === true &&
+      lib.mealWasDeducted({ ...base, autoDeductedAt: "2026-12-27T10:00:00Z", notMadeAt: "2026-12-27T11:00:00Z" }) === false &&
+      lib.mealWasDeducted({ ...base, notMadeAt: "2026-12-27T11:00:00Z" }) === false &&
+      lib.mealWasDeducted(base) === false
+    ) || "mealWasDeducted no distingue la marca de hoy";
   });
 
   return { skipped: false, results };
