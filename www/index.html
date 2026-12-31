@@ -10,7 +10,7 @@
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
     <title>Home Stuff</title>
     
-  <link rel="stylesheet" crossorigin href="./assets/index-zkgfq7zh.css"><script type="module" crossorigin src="./assets/index-mzbv7q76.js"></script></head>
+  <link rel="stylesheet" crossorigin href="./assets/index-zkgfq7zh.css"><script type="module" crossorigin src="./assets/index-191y6bt2.js"></script></head>
   <body>
     <div data-generated-space-root="">
       <!-- Guardián de arranque (v1.0.33): si React no llega a montar, la
@@ -30,22 +30,23 @@
         <p style="font-size:22px;font-weight:800;margin:0">Home Stuff</p>
         <p id="hs-boot-msg" style="font-size:15px;margin:0;color:#4b5563">Cargando tu casa…</p>
         <div id="hs-boot-error" hidden style="max-width:340px">
-          <p style="font-size:15px;line-height:1.55;margin:0 0 12px;color:#4b5563">
+          <p id="hs-boot-err1" style="font-size:15px;line-height:1.55;margin:0 0 12px;color:#4b5563">
             Home Stuff no ha podido arrancar en este móvil.
           </p>
-          <p style="font-size:15px;line-height:1.55;margin:0 0 12px;color:#4b5563">
+          <p id="hs-boot-err2" style="font-size:15px;line-height:1.55;margin:0 0 12px;color:#4b5563">
             Lo más probable es que la versión de <b>Android System WebView</b> de este
             móvil esté desactualizada y no pueda abrir la app. Abre
             <b> Play Store</b>, busca «Android System WebView», pulsa
             <b> Actualizar</b> y vuelve a abrir Home Stuff.
           </p>
-          <p style="font-size:15px;line-height:1.55;margin:0 0 16px;color:#4b5563">
+          <p id="hs-boot-err3" style="font-size:15px;line-height:1.55;margin:0 0 16px;color:#4b5563">
             Si ya está actualizado y sigue sin arrancar, prueba a reiniciar el móvil.
           </p>
           <button
             type="button"
             onclick="window.location.reload()"
             style="border:0;border-radius:999px;background:#6366f1;color:#fff;font-size:15px;font-weight:700;padding:12px 24px;cursor:pointer"
+            id="hs-boot-retry"
           >
             Reintentar
           </button>
@@ -57,6 +58,37 @@
       // arriba en vez de dejar la pantalla en negro. `App.tsx` pone
       // `window.__homeStuffMounted = true` en cuanto React monta.
       (function () {
+
+      // Idioma elegido (home-stuff-lang): la pantalla de arranque también
+      // habla ese idioma, antes de que React monte.
+      (function () {
+        var lang = "es";
+        try { lang = localStorage.getItem("home-stuff-lang") || "es"; } catch (e) {}
+        if (lang !== "en" && lang !== "no") return;
+        document.documentElement.lang = lang === "no" ? "nb" : lang;
+        var texts = {
+          en: {
+            msg: "Loading your home\u2026",
+            err1: "Home Stuff could not start on this phone.",
+            err2: "Most likely the <b>Android System WebView</b> version on this phone is out of date and cannot open the app. Open <b>Play Store</b>, search for \u00abAndroid System WebView\u00bb, tap <b>Update</b> and open Home Stuff again.",
+            err3: "If it is already updated and still does not start, try restarting the phone.",
+            retry: "Try again"
+          },
+          no: {
+            msg: "Laster inn hjemmet ditt \u2026",
+            err1: "Home Stuff kunne ikke starte på denne telefonen.",
+            err2: "Mest sannsynlig er versjonen av <b>Android System WebView</b> på denne telefonen utdatert og kan ikke åpne appen. Åpne <b>Play Store</b>, søk etter \u00abAndroid System WebView\u00bb, trykk <b>Oppdater</b> og åpne Home Stuff igjen.",
+            err3: "Hvis den allerede er oppdatert og fortsatt ikke starter, prøv å starte telefonen på nytt.",
+            retry: "Prøv igjen"
+          }
+        }[lang];
+        var set = function (id, html) { var el = document.getElementById(id); if (el) el.innerHTML = html; };
+        set("hs-boot-msg", texts.msg);
+        set("hs-boot-err1", texts.err1);
+        set("hs-boot-err2", texts.err2);
+        set("hs-boot-err3", texts.err3);
+        set("hs-boot-retry", texts.retry);
+      })();
         var boot = document.getElementById("hs-boot");
         if (!boot) return;
         var shown = false;

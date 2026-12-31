@@ -12,6 +12,11 @@ de vuelta; preparar una comida a mano también descuenta). Cuando un producto ba
 producto) aparece en «A punto de acabarse». Las sugerencias de reposición son
 orientativas: nunca hay compras automáticas.
 
+La interfaz está en español, inglés y noruego (desde la 1.0.66): el
+selector está en la pantalla de acceso y en Perfil > Aplicación > Idioma,
+y la elección se guarda en cada dispositivo. Los datos del usuario
+(productos, recetas, nombres y mensajes) no se traducen.
+
 ## Este repositorio
 
 Este es el repositorio de publicación de Home Stuff: contiene la app web
